@@ -1,0 +1,870 @@
+{
+  "format": "openeden.extension",
+  "version": 2,
+  "id": "skyrimse",
+  "name": "Skyrim Special Edition",
+  "extensionVersion": "0.1.0",
+  "kind": "game",
+  "sdk": {
+    "major": 4,
+    "minor": 0
+  },
+  "toolchain": "",
+  "library": {
+    "windows": "skyrimse.dll",
+    "linux": "libskyrimse.so"
+  },
+  "provides": [],
+  "requires": [],
+  "optional": [],
+  "loadAfter": [],
+  "data": "data",
+  "settings": [
+    {
+      "key": "night eye",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "barks",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "barks test start",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "barks subtitles",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "crime",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "music",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "music seed",
+      "type": "int",
+      "default": 1
+    },
+    {
+      "key": "crime test guard",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "parent land",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "string table language",
+      "type": "string",
+      "default": "english"
+    },
+    {
+      "key": "actor test walk",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat test swing",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat test hostile",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat test crowd",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "key": "combat test duels",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "key": "combat test crowd delay",
+      "type": "float",
+      "default": 4.0
+    },
+    {
+      "key": "combat test player swing",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "combat real gear",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat test weapon",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat test power every",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "key": "combat test bash every",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "key": "combat test block",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "stones test cast",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat test ammo",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat test player spell",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat test player cast every",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "combat test player cast hold",
+      "type": "float",
+      "default": 3.0
+    },
+    {
+      "key": "combat test cast",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat test cast every",
+      "type": "float",
+      "default": 4.0
+    },
+    {
+      "key": "combat test cast hold",
+      "type": "float",
+      "default": 3.0
+    },
+    {
+      "key": "combat test spell conditions",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat spell beams",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat spell visuals",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat spell delivery",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat weapon magic",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat ranged gear",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat dual wield",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat dual cast",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat test player offhand",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat test player bow",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "combat test bow speed bonus",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "combat perks",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "combat sounds",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "combat test player perks",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat test npc perks",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat ai",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat factions",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat hostile factions",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "combat factions delay",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "combat test attacker",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "combat trace",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "progression test amount",
+      "type": "float",
+      "default": 1.0
+    },
+    {
+      "key": "player progression",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "actor test goto",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "actor packages",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "creatures",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "riding",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "paired animations",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "kill moves",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "kill moves chance",
+      "type": "float",
+      "default": 0.25
+    },
+    {
+      "key": "horse test owned",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "summons",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "summons max",
+      "type": "int",
+      "default": 1
+    },
+    {
+      "key": "summons test kill",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "summons test magicka",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "held gear",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "light falloff",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "light overrides",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "follower test recruit",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "follower test dismiss after",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "key": "inventory",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "lockpicking and books",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "journal",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "map",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "menus",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "shouts",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "fast travel",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "services",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "rest",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "harvest",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "dungeon mechanics",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "ambush",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "diseases",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "diseases test chance",
+      "type": "float",
+      "default": -1.0
+    },
+    {
+      "key": "diseases test infect",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "diseases seed",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "key": "hud style",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "sneak",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "rest test ignore owner",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "shouts test learn",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "shouts test unlock",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "shouts test souls",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "key": "shouts test shout",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "werewolf",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "werewolf test grant",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "werewolf test seconds",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "shouts test shout every",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "shouts test shout hold",
+      "type": "float",
+      "default": 1.0
+    },
+    {
+      "key": "journal test quests",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "key": "story test event",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "story test delay",
+      "type": "float",
+      "default": 8.0
+    },
+    {
+      "key": "story test quest",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "dialogue debug topic",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "conditions debug quest",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "story trace",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "inventory test items",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "crafting",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "crafting test bench",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "crafting ignore conditions",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "crafting alchemy skill",
+      "type": "int",
+      "default": 15
+    },
+    {
+      "key": "crafting smithing skill",
+      "type": "int",
+      "default": 15
+    },
+    {
+      "key": "crafting enchanting skill",
+      "type": "int",
+      "default": 15
+    },
+    {
+      "key": "papyrus",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "actor sleep snap",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "actor seat idles",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "actor bar clips",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "actor counter lean",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "player level",
+      "type": "int",
+      "default": 1
+    },
+    {
+      "key": "player speech",
+      "type": "int",
+      "default": 15
+    },
+    {
+      "key": "player gold",
+      "type": "int",
+      "default": 100
+    },
+    {
+      "key": "player female",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "player body",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "first person body",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "character creation",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "dragons",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "dragons flight",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "dragons test place",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "dragons test replace",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "dragons test ground seconds",
+      "type": "float",
+      "default": 0
+    },
+    {
+      "key": "dragons test air seconds",
+      "type": "float",
+      "default": 0
+    },
+    {
+      "key": "dragons test health",
+      "type": "float",
+      "default": 0
+    },
+    {
+      "key": "dragons navmesh",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "dragons test damage scale",
+      "type": "float",
+      "default": 1
+    },
+    {
+      "key": "dragons test kill at",
+      "type": "float",
+      "default": 0
+    },
+    {
+      "key": "vampirism",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "vampirism test stage",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "key": "vampirism test cure",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "main quest test stage",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "main quest start",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "houses",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "house building",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "houses test permission",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "companions test training",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "companions",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "marriage",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "marriage test friends",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "marriage test fin stage",
+      "type": "int",
+      "default": 0
+    },
+    {
+      "key": "main quest whiterun",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "forsworn conspiracy",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "laid to rest",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "quest rules",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "blood on the ice",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "dragonborn",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "dragonborn test stage",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "dragonborn test prerequisites",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "civil war",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "quest alias packages",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "scene park seconds",
+      "type": "float",
+      "default": 0.0
+    },
+    {
+      "key": "actor cell moves",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "college",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "daedric quests",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "bards college",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "dark brotherhood",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "dawnguard",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "golden claw",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "thieves guild",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "solitude",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "side quests",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "blade in the dark",
+      "type": "bool",
+      "default": false
+    }
+  ],
+  "licence": "GPL-3.0-or-later"
+}
