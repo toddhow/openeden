@@ -2,6 +2,7 @@
 
 #include <components/debug/debuglog.hpp>
 #include <components/esm3/loadcont.hpp>
+#include <components/mwanimation/object.hpp>
 
 #include "../mwbase/environment.hpp"
 #include "../mwbase/windowmanager.hpp"
@@ -16,11 +17,11 @@ namespace MWMechanics
     {
         removeObject(ptr);
 
-        MWRender::Animation* anim = MWBase::Environment::get().getWorld()->getAnimation(ptr);
-        if (anim == nullptr)
+        auto* anim = MWBase::Environment::get().getWorld()->getAnimation(ptr);
+        if (!anim || !anim->animation.get())
             return;
 
-        const auto it = mObjects.emplace(mObjects.end(), ptr, *anim);
+        const auto it = mObjects.emplace(mObjects.end(), ptr, anim);
         mIndex.emplace(ptr.mRef, it);
     }
 
@@ -150,10 +151,10 @@ namespace MWMechanics
             iter->second->clearAnimQueue(clearScripted);
     }
 
-    void Objects::getObjectsInRange(const osg::Vec3f& position, float radius, std::vector<MWWorld::Ptr>& out) const
+    void Objects::getObjectsInRange(const vsg::vec3& position, float radius, std::vector<MWWorld::Ptr>& out) const
     {
         for (const CharacterController& object : mObjects)
-            if ((position - object.getPtr().getRefData().getPosition().asVec3()).length2() <= radius * radius)
+            if (vsg::length2(position - object.getPtr().getRefData().getPosition().asVec3()) <= radius * radius)
                 out.push_back(object.getPtr());
     }
 

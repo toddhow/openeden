@@ -10,6 +10,7 @@
 #include <components/fallback/fallback.hpp>
 #include <components/misc/objectpool.hpp>
 #include <components/misc/strings/algorithm.hpp>
+#include <components/misc/vsgmath.hpp>
 #include <components/settings/settings.hpp>
 
 #include "../mwbase/soundmanager.hpp"
@@ -76,6 +77,7 @@ namespace MWSound
         {
             const MWWorld::CellStore* mCell;
             StreamPtr mStream;
+            std::string mFile; // task 0071: the name say() was called with, the key of the facial curves
         };
 
         typedef std::map<const MWWorld::LiveCellRefBase*, SaySound> SaySoundMap;
@@ -89,10 +91,10 @@ namespace MWSound
         MusicType mMusicType;
 
         bool mListenerUnderwater;
-        osg::Vec3f mListenerPos;
-        osg::Vec3f mListenerDir;
-        osg::Vec3f mListenerUp;
-        osg::Vec3f mListenerVel;
+        vsg::vec3 mListenerPos;
+        vsg::vec3 mListenerDir;
+        vsg::vec3 mListenerUp;
+        vsg::vec3 mListenerVel;
 
         int mPausedSoundTypes[BlockerType::MaxCount] = {};
 
@@ -118,7 +120,7 @@ namespace MWSound
         SoundPtr getSoundRef();
         StreamPtr getStreamRef();
 
-        StreamPtr playVoice(DecoderPtr decoder, const osg::Vec3f& pos, bool playlocal);
+        StreamPtr playVoice(DecoderPtr decoder, const vsg::vec3& pos, bool playlocal);
 
         void streamMusicFull(VFS::Path::NormalizedView filename);
         void advanceMusic(VFS::Path::NormalizedView filename, float fadeOut = 1.f);
@@ -133,8 +135,6 @@ namespace MWSound
             PlayMode mode, float offset);
 
         void updateSounds(float duration);
-        void updateRegionSound(float duration);
-        void updateWaterSound();
         void updateMusic(float duration);
 
         enum class WaterSoundAction
@@ -166,6 +166,9 @@ namespace MWSound
 
         bool isEnabled() const override { return mOutput->isInitialized(); }
         ///< Returns true if sound system is enabled
+
+        void updateRegionSound(float duration);
+        void updateWaterSound();
 
         void stopMusic() override;
         ///< Stops music if it's playing
@@ -199,6 +202,7 @@ namespace MWSound
         ///< Stop an actor speaking
 
         float getSaySoundLoudness(const MWWorld::ConstPtr& reference) const override;
+        bool getSayPlayback(const MWWorld::ConstPtr& reference, std::string_view& file, float& seconds) const override;
         ///< Check the currently playing say sound for this actor
         /// and get an average loudness value (scale [0,1]) at the current time position.
         /// If the actor is not saying anything, returns 0.
@@ -236,8 +240,8 @@ namespace MWSound
         ///< Play_NoTrack is specified.
         ///< @param offset Number of seconds into the sound to start playback.
 
-        Sound* playSound3D(const osg::Vec3f& initialPos, const ESM::RefId& soundId, float volume, float pitch,
-            Type type, PlayMode mode, float offset = 0) override;
+        Sound* playSound3D(const vsg::vec3& initialPos, const ESM::RefId& soundId, float volume, float pitch, Type type,
+            PlayMode mode, float offset = 0) override;
         ///< Play a 3D sound at \a initialPos. If the sound should be moving, it must be updated using
         ///< Sound::setPosition.
         ///< @param offset Number of seconds into the sound to start playback.
@@ -282,9 +286,9 @@ namespace MWSound
         void update(float duration);
 
         void setListenerPosDir(
-            const osg::Vec3f& pos, const osg::Vec3f& dir, const osg::Vec3f& up, bool underwater) override;
+            const vsg::vec3& pos, const vsg::vec3& dir, const vsg::vec3& up, bool underwater) override;
 
-        void setListenerVel(const osg::Vec3f& vel) override;
+        void setListenerVel(const vsg::vec3& vel) override;
 
         void updatePtr(const MWWorld::ConstPtr& old, const MWWorld::ConstPtr& updated) override;
 

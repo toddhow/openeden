@@ -1,24 +1,30 @@
 #ifndef MGUI_Inventory_H
 #define MGUI_Inventory_H
 
+#include <vsg/core/ref_ptr.h>
+
+#include <components/misc/vsgmath.hpp>
+
 #include "mode.hpp"
 #include "windowpinnablebase.hpp"
 
-#include "../mwrender/characterpreview.hpp"
 #include "../mwworld/ptr.hpp"
 
-#include <components/misc/notnullptr.hpp>
-
-namespace osg
+namespace vsg
 {
-    class Group;
+    class Context;
+    class Node;
 }
 
 namespace Resource
 {
     class ResourceSystem;
 }
-
+namespace MWRender
+{
+    class Inventory;
+    class Preview;
+}
 namespace MWGui
 {
     namespace Widgets
@@ -36,8 +42,7 @@ namespace MWGui
     class InventoryWindow : public WindowPinnableBase
     {
     public:
-        explicit InventoryWindow(DragAndDrop& dragAndDrop, ItemTransfer& itemTransfer, osg::Group* parent,
-            Resource::ResourceSystem* resourceSystem);
+        InventoryWindow(MWRender::Preview* preview, DragAndDrop* dragAndDrop, ItemTransfer* itemTransfer);
 
         void onOpen() override;
 
@@ -60,7 +65,7 @@ namespace MWGui
 
         void updateItemView();
 
-        void updatePlayer();
+        void updatePlayer(const MWWorld::Ptr&);
 
         void clear() override;
 
@@ -116,7 +121,7 @@ namespace MWGui
         int mLastYSize;
 
         std::unique_ptr<MyGUI::ITexture> mPreviewTexture;
-        std::unique_ptr<MWRender::InventoryPreview> mPreview;
+        std::unique_ptr<MWRender::Inventory> mPreview;
 
         bool mTrading;
         bool mUpdateNextFrame;
@@ -157,7 +162,7 @@ namespace MWGui
         void updateArmorRating();
 
         MyGUI::IntSize getPreviewViewportSize() const;
-        osg::Vec2i mapPreviewWindowToViewport(int x, int y) const;
+        vsg::vec2 mapPreviewWindowToViewport(int x, int y) const;
 
         void adjustPanes();
 

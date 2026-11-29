@@ -10,6 +10,7 @@
 #include "globalcreator.hpp"
 #include "infocreator.hpp"
 #include "landcreator.hpp"
+#include "meshsubview.hpp"
 #include "pathgridcreator.hpp"
 #include "previewsubview.hpp"
 #include "referenceablecreator.hpp"
@@ -117,6 +118,7 @@ void CSVWorld::addSubViewFactories(CSVDoc::SubViewFactoryManager& manager)
     manager.add(CSMWorld::UniversalId::Type_RegionMap, new CSVDoc::SubViewFactory<RegionMapSubView>);
 
     manager.add(CSMWorld::UniversalId::Type_Scene, new CSVDoc::SubViewFactory<SceneSubView>);
+    manager.add(CSMWorld::UniversalId::Type_Mesh, new CSVDoc::SubViewFactory<MeshSubView>);
 
     // More other stuff
     manager.add(CSMWorld::UniversalId::Type_Filters,

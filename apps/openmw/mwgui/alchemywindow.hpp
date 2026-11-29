@@ -13,7 +13,10 @@
 #include "itemselection.hpp"
 #include "windowbase.hpp"
 
-#include "../mwmechanics/alchemy.hpp"
+namespace openeden::sdk::game
+{
+    class AlchemySession;
+}
 
 namespace MWGui
 {
@@ -26,6 +29,7 @@ namespace MWGui
     {
     public:
         AlchemyWindow();
+        ~AlchemyWindow();
 
         void onOpen() override;
 
@@ -95,7 +99,7 @@ namespace MWGui
 
         void update();
 
-        std::unique_ptr<MWMechanics::Alchemy> mAlchemy;
+        std::unique_ptr<openeden::sdk::game::AlchemySession> mAlchemy;
 
         std::vector<ItemWidget*> mApparatus;
         std::vector<ItemWidget*> mIngredients;

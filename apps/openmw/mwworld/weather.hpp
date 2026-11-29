@@ -5,14 +5,22 @@
 #include <map>
 #include <string>
 
-#include <osg/Vec4f>
+#include <components/misc/vsgmath.hpp>
+
+#include <vsg/maths/vec4.h>
 
 #include <components/esm/refid.hpp>
 #include <components/fallback/fallback.hpp>
+#include <components/render/covermath.hpp>
+#include <components/render/lightningmath.hpp>
+#include <components/render/weatherstate.hpp>
+#include <components/render/weathertransition.hpp>
 
 #include "../mwbase/soundmanager.hpp"
 
-#include "../mwrender/skyutil.hpp"
+#include "../mwrender/weatherdata.hpp"
+
+#include "weatherparams.hpp"
 
 namespace ESM
 {
@@ -24,7 +32,7 @@ namespace ESM
 
 namespace MWRender
 {
-    class RenderingManager;
+    class RenderManager;
 }
 
 namespace Loading
@@ -40,6 +48,7 @@ namespace Fallback
 namespace MWWorld
 {
     class TimeStamp;
+    class CellStore;
 
     enum NightDayMode
     {
@@ -127,30 +136,53 @@ namespace MWWorld
     class Weather
     {
     public:
-        static osg::Vec3f defaultDirection();
+        static vsg::vec3 defaultDirection();
 
         Weather(const ESM::RefId id, const int scriptId, const std::string& name, float stormWindSpeed, float rainSpeed,
             float dlFactor, float dlOffset, const std::string& particleEffect);
+
+        // OpenEden (task 0127): the same weather from a plain description. The constructor above is this one with
+        // `weatherParamsFromFallback(name)`.
+        Weather(const ESM::RefId id, const int scriptId, const std::string& name, float stormWindSpeed, float rainSpeed,
+            float dlFactor, float dlOffset, const std::string& particleEffect, const WeatherParams& params);
 
         ESM::RefId mId;
         int mScriptId;
         std::string mName;
         std::string mCloudTexture;
+        size_t mCloudTextureIndex = 0;
+        // Task 0127 stage W-S3 (a game pack's weather only): more cloud pictures and the image space.
+        std::vector<ExtraCloudParams> mExtraClouds;
+        std::optional<ImageSpaceParams> mImageSpace;
 
         // Sky (atmosphere) color
-        TimeOfDayInterpolator<osg::Vec4f> mSkyColor;
+        TimeOfDayInterpolator<vsg::vec4> mSkyColor;
         // Fog color
-        TimeOfDayInterpolator<osg::Vec4f> mFogColor;
+        TimeOfDayInterpolator<vsg::vec4> mFogColor;
         // Ambient lighting color
-        TimeOfDayInterpolator<osg::Vec4f> mAmbientColor;
+        TimeOfDayInterpolator<vsg::vec4> mAmbientColor;
         // Sun (directional) lighting color
-        TimeOfDayInterpolator<osg::Vec4f> mSunColor;
+        TimeOfDayInterpolator<vsg::vec4> mSunColor;
+
+        // Task 0355 stage k (a game pack's weather only): the directional ambient, one interpolator per face (+X, -X,
+        // +Y, -Y, +Z, -Z). Empty for Morrowind.
+        std::optional<AmbientCubeParams> mAmbientCube;
+
+        // Task 0362 item 1 (a game pack's weather only): the fog's colour where it starts; mFogColor is then its far
+        // end.
+        std::optional<TimeOfDayInterpolator<vsg::vec4>> mFogNearColor;
+
+        // Task 0375 (a game pack's weather only): volumetric lighting (WeatherParams::volumetric's layout).
+        std::optional<TimeOfDayInterpolator<vsg::vec4>> mVolumetric;
+
+        // Task 0389 stage b (a game pack's weather only): whether the weather's data names an aurora.
+        std::optional<bool> mAurora;
 
         // Fog depth/density
         TimeOfDayInterpolator<float> mLandFogDepth;
 
         // Color modulation for the sun itself during sunset
-        osg::Vec4f mSunDiscSunsetColor;
+        vsg::vec4 mSunDiscSunsetColor;
 
         // Used by scripts to animate signs, etc based on the wind (GetWindSpeed)
         float mWindSpeed;
@@ -176,6 +208,14 @@ namespace MWWorld
         ESM::RefId mRainLoopSoundID;
 
         std::array<ESM::RefId, 4> mThunderSoundID;
+
+        // Task 0127 stage W-S4 (a game pack's weather only): its sounds as files, and the thunder that has been struck
+        // and is not heard yet (it comes after the flash, NeutralWeatherSound::thunderDelaySeconds).
+        NeutralWeatherSound::Set mSounds;
+        NeutralWeatherSound::DelayedThunder mDelayedThunder;
+        std::uint32_t mStrikeCounter = 0;
+        /// Drops thunder waiting to be heard (the weather's sounds were stopped).
+        void clearPendingThunder() { mDelayedThunder.clear(); }
 
         // Is this an ash storm / blight storm? If so, the following will happen:
         // - The particles and clouds will be oriented so they appear to come from the Red Mountain.
@@ -208,7 +248,7 @@ namespace MWWorld
 
         std::string mRainEffect;
 
-        osg::Vec3f mStormDirection;
+        vsg::vec3 mStormDirection;
 
         float mCloudsMaximumPercent;
 
@@ -219,6 +259,28 @@ namespace MWWorld
         float cloudBlendFactor(const float transitionRatio) const;
 
         float calculateThunder(const float transitionRatio, const float elapsedSeconds, const bool isPaused);
+
+        // OpenEden (task 0040): whether a strike has happened since the last call, and how strong the strongest was
+        // (1 for the closest thunder sound, 0.25 for the farthest). Clears the strike. The flash the vanilla game draws
+        // is unchanged; this only lets the renderer's lightning follow the same thunder schedule.
+        bool takeStrike(float& strength);
+
+        // OpenEden (task 0094, stage W0): read-only facts for the weather state contract. They only observe what the
+        // vanilla thunder schedule already did: nothing here draws a random number or changes a flash.
+        float thunderFrequency() const { return mThunderFrequency; }
+        /// Strikes this weather has made since the game started (not saved).
+        std::uint32_t strikeTotal() const { return mStrikeTotal; }
+        /// The vanilla distance index (0 near to 3 far) of this weather's last strike.
+        std::uint32_t lastStrikeDistance() const { return mLastStrikeDistance; }
+        /// A process-wide serial of this weather's last strike (0 for none), so the manager can tell which of two
+        /// weathers in a transition struck last.
+        std::uint32_t lastStrikeSerial() const { return mLastStrikeSerial; }
+
+        /// Task 0094 stage W3 (`[Rendering] lightning thunder delay`, cosmetic, off): the vanilla thunder sound of a
+        /// strike is heard after the bolt's distance over the speed of sound instead of at once. No random number is
+        /// involved (the delay is a hash of the strike's serial and its distance index), the strike, its distance and
+        /// the flash are as before; only the moment of the sound call moves.
+        void setThunderDelay(bool on) { mThunderDelay = on; }
 
     private:
         float mTransitionDelta;
@@ -231,6 +293,11 @@ namespace MWWorld
         float mFlashDecrement;
 
         float mFlashBrightness;
+        float mPendingStrike = 0.f; // task 0040: the strongest strike not yet taken, 0 for none
+        std::uint32_t mStrikeTotal = 0; // task 0094: see strikeTotal()
+        std::uint32_t mLastStrikeDistance = 0;
+        std::uint32_t mLastStrikeSerial = 0;
+        bool mThunderDelay = false;
 
         void flashDecrement(const float elapsedSeconds);
         float thunderChance(const float transitionRatio, const float elapsedSeconds) const;
@@ -243,6 +310,8 @@ namespace MWWorld
     public:
         explicit RegionWeather(const ESM::Region& region);
         explicit RegionWeather(const ESM::RegionWeatherState& state);
+        // OpenEden (task 0127): a region made of a neutral world's weather list (chances by table position).
+        explicit RegionWeather(std::vector<uint8_t> chances);
 
         operator ESM::RegionWeatherState() const;
 
@@ -298,8 +367,15 @@ namespace MWWorld
     {
     public:
         // Have to pass fallback and Store, can't use singleton since World isn't fully constructed yet at the time
-        WeatherManager(MWRender::RenderingManager& rendering, MWWorld::ESMStore& store);
+        // OpenEden (task 0127): with `neutral` the weather table, the clock and the region lists come from a game
+        // pack (neutralweather.hpp) instead of Morrowind's INI keys and the store's regions.
+        WeatherManager(
+            MWRender::RenderManager& rendering, MWWorld::ESMStore& store, const NeutralWeatherSetup* neutral = nullptr);
         ~WeatherManager();
+
+        /// The weather region of a cell: its `ESM::Region`, or for a neutral world the provider's key (the region is
+        /// then created from the provider's list the first time it is asked for).
+        ESM::RefId regionOf(const CellStore& cell);
 
         /**
          * Change the weather in the specified region by id of the weather
@@ -326,7 +402,7 @@ namespace MWWorld
         /// Are we in an ash or blight storm?
         bool isInStorm() const;
 
-        osg::Vec3f getStormDirection() const;
+        vsg::vec3 getStormDirection() const;
 
         void advanceTime(double hours, bool incremental);
 
@@ -364,8 +440,16 @@ namespace MWWorld
         void clear();
 
     private:
+        WeatherManager(MWRender::RenderManager& rendering, MWWorld::ESMStore& store, const NeutralWeatherSetup* neutral,
+            WeatherManagerParams params);
+
         MWWorld::ESMStore& mStore;
-        MWRender::RenderingManager& mRendering;
+        MWRender::RenderManager& mRendering;
+        std::shared_ptr<RegionWeatherProvider> mRegionProvider; // null for Morrowind
+        /// Developer aid (OPENEDEN_NEUTRAL_FORCE_WEATHER, a pack's weather only): the table index every region starts
+        /// in.
+        int mForcedWeather = -1;
+        float mAtmosphereNightRoll = 0;
         float mSunriseTime;
         float mSunsetTime;
         float mSunriseDuration;
@@ -378,6 +462,11 @@ namespace MWWorld
         TimeOfDayInterpolator<float> mNightFade;
 
         float mHoursBetweenWeatherChanges;
+        // Task 0127 stage W-S3 (a game pack's climate): the sun pictures and the moons the sky has.
+        std::string mSunTexture;
+        std::string mSunGlareTexture;
+        bool mMasserAvailable = true;
+        bool mSecundaAvailable = true;
         float mRainSpeed;
 
         // underwater fog not really related to weather, but we handle it here because it's convenient
@@ -392,7 +481,7 @@ namespace MWWorld
         float mNextWindSpeed;
         bool mIsStorm;
         bool mPrecipitation;
-        osg::Vec3f mStormDirection;
+        vsg::vec3 mStormDirection;
 
         ESM::RefId mCurrentRegion;
         float mTimePassed;
@@ -405,14 +494,54 @@ namespace MWWorld
         int mQueuedWeather;
         std::map<ESM::RefId, RegionWeather> mRegions;
         MWRender::WeatherResult mResult;
+        // task 0034: mResult after the atmosphere model, kept between frames to reuse its strings
+        MWRender::WeatherResult mAtmosphereResult;
+        // task 0037: how wet the ground is, 0 to 1 (not saved: after a load it builds up again in seconds)
+        float mWetness = 0.f;
+        // task 0039: how much snow and ash lies on the ground, 0 to 1 each (not saved)
+        Render::Cover::State mCover;
+        // task 0040: lightning as light (not saved): the flashes shown, the game seconds counted for them, and the
+        // strikes counted for the flash directions
+        Render::Lightning::Flasher mFlasher;
+        float mLightningTime = 0.f;
+        // task 0094 stage W0: the weather state contract, and the last one logged by `weather state debug`
+        Render::WeatherState::State mWeatherState;
+        Render::WeatherState::State mLoggedWeatherState;
+        bool mWeatherStateLogged = false;
+        // task 0094 stage W4 (`weather smooth transitions`): the two weathers of a transition at full strength (their
+        // wind direction is filled when the state is built), the transition's factor (0 to 1), the wetness target of
+        // the eased factor, and the slew-limited storm look
+        Render::WeatherState::Input mEndpointA;
+        Render::WeatherState::Input mEndpointB;
+        bool mEndpointsValid = false;
+        float mEndpointFactor = 0.f;
+        float mSmoothWetnessTarget = 0.f;
+        Render::WeatherTransition::Smoother mStormSmoother;
 
         MWBase::Sound* mAmbientSound{ nullptr };
         ESM::RefId mPlayingAmbientSoundID;
         MWBase::Sound* mRainSound{ nullptr };
         ESM::RefId mPlayingRainSoundID;
 
+        // Task 0127 stage W-S4: a game pack's weather sounds are files. One loop each for the default, the
+        // precipitation and the wind (a wind that is not a loop is a gust now and then); `file` is what has been asked
+        // of the sound manager (also when it has no device: the calls are logged), `sound` the handle it gave.
+        struct NeutralLoop
+        {
+            std::string file;
+            MWBase::Sound* sound = nullptr;
+        };
+        NeutralLoop mNeutralLoops[3];
+        int mMoonTraceHour = -2; // the game hour of the last "moon" log line of a game pack's weather
+        NeutralWeatherSound::GustTimer mNeutralGusts;
+        void updateNeutralSounds(float duration, bool paused);
+        void stopNeutralSounds();
+        /// The weather whose sounds play now: the next one past the rain threshold of a transition, else the current.
+        [[nodiscard]] int soundWeather() const;
+
         void addWeather(
             const std::string& name, float dlFactor, float dlOffset, const std::string& particleEffect = "");
+        void addWeather(const WeatherEntry& entry);
 
         void importRegions();
 
@@ -426,6 +555,18 @@ namespace MWWorld
         void addWeatherTransition(const int weatherID);
 
         void calculateWeatherResult(const float gameHour, const float elapsedSeconds, const bool isPaused);
+        void applyAtmosphere(MWRender::WeatherResult& result, float sunHeight) const;
+        void updateWetness(float duration, bool paused, bool isExterior);
+        void updateCover(float duration, bool paused, bool isExterior);
+        // task 0094 stage W0: builds Render::WeatherState::State from what the manager already has and hands it to the
+        // renderer (no visible effect; `weather state debug` logs it when it changes)
+        void updateWeatherState(float duration, bool paused);
+        // task 0094 stage W4: what the ground's wetness heads for (0 to 1) with `weather smooth transitions`
+        [[nodiscard]] float smoothWetnessTarget() const;
+        // task 0040: the flash colour to add to the sun, ambient and fog this frame (zero when `lightning` is off or
+        // the vanilla flash is used); tells the renderer the flash's brightness and direction
+        vsg::vec3 updateLightning(const float elapsedSeconds, const bool isPaused);
+        void startLightningStrike(std::uint32_t serial, unsigned distance);
         void calculateResult(const int weatherID, const float gameHour);
         void calculateTransitionResult(const float factor, const float gameHour);
         float calculateWindSpeed(int weatherId, float currentSpeed);

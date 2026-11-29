@@ -5,6 +5,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <components/files/istreamptr.hpp>
@@ -19,6 +22,49 @@ namespace ToUTF8
 
 namespace Nif
 {
+    /// Which file versions a Reader accepts. Each version row of versionTable() is first allowed in one of these sets
+    /// and in every later one (task 0082).
+    enum class VersionSet : std::uint8_t
+    {
+        Morrowind, // 4.0.0.0 and 4.0.0.2: what the game reads
+        SkyrimSE, // Morrowind's and Skyrim SE (20.2.0.7, user version 12, stream version 100)
+        Any, // every version the record reader can parse; unknown version numbers are tried too
+    };
+
+    /// One row of the table of NIF versions the project knows by name.
+    struct VersionInfo
+    {
+        /// A user version that is not compared even when ReadOptions::mStrict is set.
+        static constexpr std::uint32_t sAnyUserVersion = 0xFFFFFFFFu;
+
+        std::string_view mName;
+        std::uint32_t mVersion;
+        std::uint32_t mUserVersion;
+        std::uint32_t mBethVersion; // the Bethesda stream version
+        VersionSet mFirstAllowedIn;
+    };
+
+    /// The known versions, in a fixed order.
+    std::span<const VersionInfo> versionTable();
+
+    /// The row for a file version and Bethesda stream version, or null.
+    const VersionInfo* findVersion(std::uint32_t version, std::uint32_t bethVersion);
+
+    /// How a file is read.
+    struct ReadOptions
+    {
+        VersionSet mAllowedVersions = VersionSet::Morrowind;
+        /// Also compare the user version with the version row's.
+        bool mStrict = false;
+        /// Morrowind's rule in NiNode::read: the first record, if it is a NiNode not named "bip01", loses its
+        /// transform. On for every caller that existed before the option; a scene reader of another game turns it off.
+        bool mMorrowindRootRule = true;
+        /// The name (compared without regard to case) of a first NiNode that keeps its transform when
+        /// mMorrowindRootRule is on. The reader names no game itself: Morrowind's value comes from the
+        /// compatibility pack (compat_morrowind::morrowindReadOptions), and the same value is the default here so
+        /// that every caller that existed before the option reads as it always did.
+        std::string mRootRuleExemptName = "bip01";
+    };
 
     struct NIFFile
     {
@@ -97,6 +143,26 @@ namespace Nif
         const NIFFile* mFile;
     };
 
+    /// Where one record lies in the file's bytes (task 0046, stage a). For the versions that name each record's type
+    /// in front of its data (before 5.0.0.1) the type string is part of the range; mBodyBegin is where the record's
+    /// own data starts.
+    struct RecordSpan
+    {
+        std::uint32_t mIndex = 0;
+        std::uint64_t mBegin = 0;
+        std::uint64_t mBodyBegin = 0;
+        std::uint64_t mEnd = 0;
+    };
+
+    /// The byte layout of a parsed file: the bytes before the first record, each record's span and where the root
+    /// table starts. Filled by Reader::parse(stream, options, &layout); the parse without it records nothing.
+    struct FileLayout
+    {
+        std::uint64_t mHeaderEnd = 0;
+        std::uint64_t mFooterBegin = 0;
+        std::vector<RecordSpan> mRecords;
+    };
+
     class Reader
     {
         /// File version, user version, Bethesda version
@@ -119,8 +185,8 @@ namespace Nif
 
         bool& mUseSkinning;
         const ToUTF8::StatelessUtf8Encoder* mEncoder;
+        ReadOptions mOptions;
 
-        static std::atomic_bool sLoadUnsupportedFiles;
         static std::atomic_bool sWriteNifDebugLog;
 
         /// Get the file's version in a human readable form
@@ -129,10 +195,22 @@ namespace Nif
 
     public:
         /// Open a NIF stream. The name is used for error messages.
-        explicit Reader(NIFFile& file, const ToUTF8::StatelessUtf8Encoder* encoder);
+        explicit Reader(NIFFile& file, const ToUTF8::StatelessUtf8Encoder* encoder = nullptr);
 
-        /// Parse the file
+        /// Parse the file with the process-wide default options (Morrowind versions only until
+        /// setDefaultReadOptions changes them).
         void parse(Files::IStreamPtr&& stream);
+
+        /// Parse the file with explicit options. Errors name the file, the version and, for a record, its index and
+        /// type.
+        void parse(Files::IStreamPtr&& stream, const ReadOptions& options);
+
+        /// As above, and when layout is not null, report where each record lies. The stream must start at the
+        /// file's first byte and support tellg().
+        void parse(Files::IStreamPtr&& stream, const ReadOptions& options, FileLayout* layout);
+
+        /// The options of the parse in progress or the last one.
+        const ReadOptions& getOptions() const { return mOptions; }
 
         /// Get a given record
         Record* getRecord(size_t index) const { return mRecords.at(index).get(); }
@@ -156,7 +234,11 @@ namespace Nif
         /// Get the Bethesda version of the NIF format used
         std::uint32_t getBethVersion() const { return mBethVersion; }
 
-        static void setLoadUnsupportedFiles(bool load);
+        /// The options parse(stream) uses. Set once at start-up, before any thread reads NIF files; the many readers
+        /// that call parse(stream) (the game's resource managers, the renderer's NIF loader) share it. A reader that
+        /// needs other options calls parse(stream, options).
+        static void setDefaultReadOptions(const ReadOptions& options);
+        static ReadOptions getDefaultReadOptions();
 
         static void setWriteNifDebugLog(bool load);
     };

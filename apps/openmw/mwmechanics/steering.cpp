@@ -6,14 +6,12 @@
 #include "../mwworld/class.hpp"
 #include "../mwworld/ptr.hpp"
 
-#include "../mwbase/environment.hpp"
-
 #include "movement.hpp"
 
 namespace MWMechanics
 {
 
-    bool smoothTurn(const MWWorld::Ptr& actor, float targetAngleRadians, int axis, float epsilonRadians)
+    bool smoothTurn(const MWWorld::Ptr& actor, float dt, float targetAngleRadians, int axis, float epsilonRadians)
     {
         MWMechanics::Movement& movement = actor.getClass().getMovementSettings(actor);
         float diff
@@ -25,21 +23,20 @@ namespace MWMechanics
         if (absDiff < epsilonRadians)
             return true;
 
-        float limit
-            = getAngularVelocity(actor.getClass().getMaxSpeed(actor)) * MWBase::Environment::get().getFrameDuration();
+        float limit = getAngularVelocity(actor.getClass().getMaxSpeed(actor)) * dt;
         if (Settings::game().mSmoothMovement)
-            limit *= std::min(absDiff / osg::PIf + 0.1f, 0.5f);
+            limit *= std::min(absDiff / Misc::VsgMath::PIf + 0.1f, 0.5f);
 
         if (absDiff > limit)
-            diff = osg::sign(diff) * limit;
+            diff = Misc::VsgMath::sign(diff) * limit;
 
         movement.mRotation[axis] = diff;
         return false;
     }
 
-    bool zTurn(const MWWorld::Ptr& actor, float targetAngleRadians, float epsilonRadians)
+    bool zTurn(const MWWorld::Ptr& actor, float duration, float targetAngleRadians, float epsilonRadians)
     {
-        return smoothTurn(actor, targetAngleRadians, 2, epsilonRadians);
+        return smoothTurn(actor, duration, targetAngleRadians, 2, epsilonRadians);
     }
 
 }

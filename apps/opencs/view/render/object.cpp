@@ -1,12 +1,13 @@
 #include "object.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <exception>
-#include <stddef.h>
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+#include <vsg/core/Visitor.h>
+#include <vsg/utils/ComputeBounds.h>
 
 #include <apps/opencs/model/prefs/category.hpp>
 #include <apps/opencs/model/prefs/setting.hpp>
@@ -16,56 +17,61 @@
 #include <apps/opencs/model/world/refcollection.hpp>
 #include <apps/opencs/model/world/refidcollection.hpp>
 #include <apps/opencs/model/world/universalid.hpp>
-#include <apps/opencs/view/render/tagbase.hpp>
-
-#include <osg/Quat>
-#include <osg/ShapeDrawable>
-
-#include <osgFX/Scribe>
 
 #include "../../model/world/cellcoordinates.hpp"
 #include "../../model/world/commandmacro.hpp"
 #include "../../model/world/commands.hpp"
 #include "../../model/world/data.hpp"
 
+#include <components/animation/transform.hpp>
 #include <components/debug/debuglog.hpp>
-#include <components/esm/esmbridge.hpp>
+#include <components/esm3/loadligh.hpp>
+#include <components/misc/constants.hpp>
+#include <components/misc/vsgmath.hpp>
+#include <components/mwanimation/context.hpp>
+#include <components/mwanimation/create.hpp>
 #include <components/resource/resourcesystem.hpp>
-#include <components/resource/scenemanager.hpp>
-#include <components/sceneutil/lightcommon.hpp>
-#include <components/sceneutil/lightmanager.hpp>
-#include <components/sceneutil/lightutil.hpp>
+#include <components/vsgutil/compilecontext.hpp>
+#include <components/vsgutil/setbin.hpp>
 
 #include "actor.hpp"
+#include "colouredgeometry.hpp"
+#include "instancemath.hpp"
 #include "mask.hpp"
-
-namespace CSVRender
-{
-    struct WorldspaceHitResult;
-}
-
-namespace ESM
-{
-    struct Light;
-}
+#include "picking.hpp"
+#include "scenehost.hpp"
+#include "selectionmarkergeometry.hpp"
 
 namespace
 {
+    // A model with nothing to measure still gets a box that can be seen.
+    constexpr float sMinimumOutlineHalfSize = 8.f;
+    const vsg::vec4 sSnapTargetColour(1, 1, 0, 1);
 
-    osg::ref_ptr<osg::Group> createErrorCube()
+    // A model that does not exist comes back as Resource::Fallback's stand-in, as the error cube of the OSG editor
+    // stood in.
+    const std::string sMissingModel = "marker_error.nif";
+
+    /// As MWRender::findSwitches in the game: every child, also those switched off.
+    class FindNightDaySwitches : public vsg::Visitor
     {
-        osg::ref_ptr<osg::Box> shape(new osg::Box(osg::Vec3f(0, 0, 0), 50.f));
-        osg::ref_ptr<osg::ShapeDrawable> shapedrawable(new osg::ShapeDrawable);
-        shapedrawable->setShape(shape);
+    public:
+        std::vector<vsg::ref_ptr<vsg::Switch>> mFound;
 
-        osg::ref_ptr<osg::Group> group(new osg::Group);
-        group->addChild(shapedrawable);
-        return group;
-    }
+        void apply(vsg::Node& node) override { node.traverse(*this); }
 
+        void apply(vsg::Switch& node) override
+        {
+            std::string name;
+            if (node.getValue("switch", name) && name == Constants::NightDayLabel)
+                mFound.emplace_back(&node);
+            for (auto& child : node.children)
+                child.node->accept(*this);
+        }
+    };
 }
 
-CSVRender::ObjectTag::ObjectTag(Object* object)
+CSVRender::ObjectTag::ObjectTag(CSVRender::Object* object)
     : TagBase(Mask_Reference)
     , mObject(object)
 {
@@ -76,99 +82,130 @@ QString CSVRender::ObjectTag::getToolTip(bool /*hideBasics*/, const WorldspaceHi
     return QString::fromUtf8(mObject->getReferenceableId().c_str());
 }
 
-void CSVRender::Object::clear() {}
-
-void CSVRender::Object::update()
+void CSVRender::Object::update(bool compile)
 {
-    clear();
-
     const CSMWorld::RefIdCollection& referenceables = mData.getReferenceables();
     const int typeIndex = referenceables.findColumnIndex(CSMWorld::Columns::ColumnId_RecordType);
     const int modelIndex = referenceables.findColumnIndex(CSMWorld::Columns::ColumnId_Model);
 
     int index = referenceables.searchId(mReferenceableId);
     const ESM::Light* light = nullptr;
-
-    mBaseNode->removeChildren(0, mBaseNode->getNumChildren());
-
-    if (index == -1)
-    {
-        mBaseNode->addChild(createErrorCube());
-        return;
-    }
+    std::string model = sMissingModel;
+    int recordType = 0;
 
     /// \todo check for Deleted state (error 1)
-
-    int recordType = referenceables.getData(index, typeIndex).toInt();
-    std::string model = referenceables.getData(index, modelIndex).toString().toUtf8().constData();
-
-    if (recordType == CSMWorld::UniversalId::Type_Light)
+    if (index != -1)
     {
-        light = &dynamic_cast<const CSMWorld::Record<ESM::Light>&>(referenceables.getRecord(index)).get();
-        if (model.empty())
-            model = "marker_light.nif";
-    }
+        recordType = referenceables.getData(index, typeIndex).toInt();
+        model = referenceables.getData(index, modelIndex).toString().toUtf8().constData();
 
-    if (recordType == CSMWorld::UniversalId::Type_CreatureLevelledList)
-    {
-        if (model.empty())
+        if (recordType == CSMWorld::UniversalId::Type_Light)
+        {
+            light = &dynamic_cast<const CSMWorld::Record<ESM::Light>&>(referenceables.getRecord(index)).get();
+            if (model.empty())
+                model = "marker_light.nif";
+        }
+
+        if (recordType == CSMWorld::UniversalId::Type_CreatureLevelledList && model.empty())
             model = "marker_creature.nif";
     }
 
+    std::unique_ptr<MWAnim::Object> animation;
     try
     {
         if (recordType == CSMWorld::UniversalId::Type_Npc || recordType == CSMWorld::UniversalId::Type_Creature)
         {
             if (!mActor)
-                mActor = std::make_unique<Actor>(mReferenceableId, mData);
-            mActor->update();
-            mBaseNode->addChild(mActor->getBaseNode());
+                mActor
+                    = std::make_unique<Actor>(mReferenceableId, mData, mHost.animContext(), [this] { update(true); });
+            animation = mActor->create();
         }
-        else if (!model.empty())
-        {
-            constexpr VFS::Path::NormalizedView meshes("meshes");
-            VFS::Path::Normalized path(meshes);
-            path /= model;
-            mResourceSystem->getSceneManager()->getInstance(path, mBaseNode);
-        }
+        else if (model.empty())
+            throw std::runtime_error(mReferenceableId.getRefIdString() + " has no model");
         else
         {
-            throw std::runtime_error(mReferenceableId.getRefIdString() + " has no model");
+            // As the classes whose useAnim is true in apps/openmw/mwclass: their models may be skinned, which needs
+            // bones.
+            const bool useAnim = recordType == CSMWorld::UniversalId::Type_Door
+                || recordType == CSMWorld::UniversalId::Type_Activator
+                || recordType == CSMWorld::UniversalId::Type_Container
+                || recordType == CSMWorld::UniversalId::Type_Light;
+            animation = MWAnim::createObject(model, useAnim, light, mHost.animContext());
         }
     }
-    catch (std::exception& e)
+    catch (const std::exception& e)
     {
-        // TODO: use error marker mesh
         Log(Debug::Error) << e.what();
     }
 
-    if (light)
+    if (animation)
     {
-        bool isExterior = false; // FIXME
-        SceneUtil::addLight(mBaseNode, SceneUtil::LightCommon(*light), Mask_Lighting, isExterior);
+        FindNightDaySwitches switches;
+        animation->node()->accept(switches);
+        mNightDaySwitches = std::move(switches.mFound);
+        if (compile)
+            mHost.compileContext()->compile(animation->node());
     }
+
+    for (auto& child : mRootNode->children)
+        mHost.compileContext()->detach(child.node);
+    mRootNode->children.clear();
+    mOutline = nullptr;
+    mAnimation = std::move(animation);
+    if (mAnimation)
+        mRootNode->addChild(mHidden ? vsg::MASK_OFF : vsg::MASK_ALL, mAnimation->node());
+    updateOutline();
+    mNightDayApply = false;
+    adjustTransform();
+}
+
+void CSVRender::Object::frameUpdate(float dt)
+{
+    if (!mAnimation)
+        return;
+    mAnimation->update(dt);
+
+    if (mNightDayApply != mHost.getNightDayApply() || mNightDayIndex != mHost.getNightDayIndex())
+    {
+        mNightDayApply = mHost.getNightDayApply();
+        mNightDayIndex = mHost.getNightDayIndex();
+        // With the preference off, the first child; the OSG editor kept the model's initial index, which VSG's reader
+        // does not record.
+        const unsigned int index = mNightDayApply ? mNightDayIndex : 0;
+        for (auto& nightDay : mNightDaySwitches)
+            for (std::size_t i = 0; i < nightDay->children.size(); ++i)
+                nightDay->children[i].mask
+                    = i == (nightDay->children.size() > index ? index : 0) ? vsg::MASK_ALL : vsg::MASK_OFF;
+    }
+}
+
+bool CSVRender::Object::isAnimated() const
+{
+    if (!mAnimation)
+        return false;
+    const auto& groups = mAnimation->autoPlay.groups;
+    return std::any_of(groups.begin(), groups.end(), [](const auto& group) { return !group.controllers.empty(); });
 }
 
 void CSVRender::Object::adjustTransform()
 {
-    if (mReferenceId.empty())
+    if (mReferenceId.empty() || !mAnimation)
         return;
 
     ESM::Position position = getPosition();
+    auto* transform = mAnimation->transform();
 
-    // position
-    mRootNode->setPosition(
-        mForceBaseToZero ? osg::Vec3() : osg::Vec3f(position.pos[0], position.pos[1], position.pos[2]));
-
-    // orientation
-    osg::Quat xr(-position.rot[0], osg::Vec3f(1, 0, 0));
-    osg::Quat yr(-position.rot[1], osg::Vec3f(0, 1, 0));
-    osg::Quat zr(-position.rot[2], osg::Vec3f(0, 0, 1));
-    mBaseNode->setAttitude(zr * yr * xr);
-
-    float scale = getScale();
-
-    mBaseNode->setScale(osg::Vec3(scale, scale, scale));
+    transform->translation
+        = mForceBaseToZero ? vsg::vec3() : vsg::vec3(position.pos[0], position.pos[1], position.pos[2]);
+    // The OSG editor's zr * yr * xr, which InstanceMath's rotation tool assumes. The game's objects take the other
+    // order (apps/openmw/mwworld/scene.cpp, makeInversedOrderObjectOsgQuat), so an object tilted on two axes looks
+    // different here, as it did in the OSG editor (task 0014, C7).
+    transform->setAttitude(
+        vsg::quat(InstanceMath::eulerToQuat(vsg::vec3(position.rot[0], position.rot[1], position.rot[2]))));
+    const vsg::vec3 actorScale = mActor ? mActor->getScale() : vsg::vec3(1.f, 1.f, 1.f);
+    const float scale = getScale();
+    transform->scale = actorScale * scale;
+    mHost.requestRedraw();
 }
 
 const CSMWorld::CellRef& CSVRender::Object::getReference() const
@@ -179,27 +216,15 @@ const CSMWorld::CellRef& CSVRender::Object::getReference() const
     return mData.getReferences().getRecord(mReferenceId).get();
 }
 
-CSVRender::Object::Object(
-    CSMWorld::Data& data, osg::Group* parentNode, const std::string& id, bool referenceable, bool forceBaseToZero)
+CSVRender::Object::Object(CSMWorld::Data& data, SceneHost& host, vsg::Group& parent, const std::string& id,
+    bool referenceable, bool forceBaseToZero, bool compile)
     : mData(data)
-    , mParentNode(parentNode)
-    , mResourceSystem(data.getResourceSystem().get())
+    , mHost(host)
+    , mRootNode(vsg::Switch::create())
+    , mTag(new ObjectTag(this))
+    , mParentNode(parent)
     , mForceBaseToZero(forceBaseToZero)
 {
-    mRootNode = new osg::PositionAttitudeTransform;
-
-    mBaseNode = new osg::PositionAttitudeTransform;
-    mBaseNode->addCullCallback(new SceneUtil::LightListCallback);
-
-    mOutline = new osgFX::Scribe;
-
-    mBaseNode->setUserData(new ObjectTag(this));
-
-    mRootNode->addChild(mBaseNode);
-
-    parentNode->addChild(mRootNode);
-
-    mRootNode->setNodeMask(Mask_Reference);
     ESM::RefId refId = ESM::RefId::stringRefId(id);
     if (referenceable)
     {
@@ -211,37 +236,79 @@ CSVRender::Object::Object(
         mReferenceableId = getReference().mRefID;
     }
 
-    adjustTransform();
-    update();
+    update(compile);
+
+    Picking::setTag(*mRootNode, mTag);
+    mShownNode = SceneHost::maskNode(Mask_Reference, mRootNode);
+    mParentNode.addChild(mShownNode);
 }
 
 CSVRender::Object::~Object()
 {
-    clear();
-
-    mParentNode->removeChild(mRootNode);
+    mActor.reset();
+    auto& children = mParentNode.children;
+    children.erase(std::remove_if(children.begin(), children.end(),
+                       [&](const vsg::ref_ptr<vsg::Node>& child) { return child.get() == mShownNode.get(); }),
+        children.end());
+    mHost.compileContext()->detach(mRootNode);
 }
 
-void CSVRender::Object::setSelected(bool selected, const osg::Vec4f& color)
+void CSVRender::Object::updateOutline()
 {
+    if (!mAnimation)
+        return;
+    auto* transform = mAnimation->transform();
+    if (mOutline)
+    {
+        auto& children = transform->children;
+        children.erase(std::remove(children.begin(), children.end(), mOutline), children.end());
+        mHost.compileContext()->detach(mOutline);
+        mOutline = nullptr;
+    }
+    if (mSelected || mSnapTarget)
+    {
+        vsg::ComputeBounds bounds;
+        bounds.useNodeBounds = false;
+        for (auto& child : transform->children)
+            child->accept(bounds);
+        vsg::vec3 min(-sMinimumOutlineHalfSize, -sMinimumOutlineHalfSize, -sMinimumOutlineHalfSize);
+        vsg::vec3 max(sMinimumOutlineHalfSize, sMinimumOutlineHalfSize, sMinimumOutlineHalfSize);
+        if (bounds.bounds.valid())
+        {
+            min = vsg::vec3(bounds.bounds.min);
+            max = vsg::vec3(bounds.bounds.max);
+        }
+        const auto lines = SelectionMarkerGeometry::boxLines(min, max);
+        auto vertices = vsg::vec3Array::create(static_cast<uint32_t>(lines.size()));
+        std::copy(lines.begin(), lines.end(), vertices->begin());
+        auto colours = vsg::vec4Array::create(static_cast<uint32_t>(lines.size()), mOutlineColour);
+
+        ColouredOptions options;
+        options.mNoDepth = true;
+        options.mPickable = false;
+        mOutline = vsgUtil::createBinSetter(SceneHost::sBinOverlay,
+            createColouredGeometry(*mHost.resources().builder, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, vertices, colours,
+                vsg::ref_ptr<vsg::Data>(), options));
+        mHost.compileContext()->compile(mOutline);
+        transform->addChild(mOutline);
+    }
+    mHost.requestRedraw();
+}
+
+void CSVRender::Object::setSelected(bool selected, const vsg::vec4& color)
+{
+    const bool changed = selected != mSelected
+        || (selected && (color.r != mOutlineColour.r || color.g != mOutlineColour.g || color.b != mOutlineColour.b));
+    const bool wasSnapTarget = mSnapTarget;
     mSelected = selected;
+    // Not through setSnapTarget, which would clear what was just set. The two exclude each other.
+    mSnapTarget = false;
 
-    if (mSnapTarget)
+    if (changed || wasSnapTarget)
     {
-        setSnapTarget(false);
+        mOutlineColour = color;
+        updateOutline();
     }
-
-    mOutline->removeChild(mBaseNode);
-    mRootNode->removeChild(mOutline);
-    mRootNode->removeChild(mBaseNode);
-    if (selected)
-    {
-        mOutline->setWireframeColor(color);
-        mOutline->addChild(mBaseNode);
-        mRootNode->addChild(mOutline);
-    }
-    else
-        mRootNode->addChild(mBaseNode);
 }
 
 bool CSVRender::Object::getSelected() const
@@ -252,23 +319,12 @@ bool CSVRender::Object::getSelected() const
 void CSVRender::Object::setSnapTarget(bool isSnapTarget)
 {
     mSnapTarget = isSnapTarget;
+    // Not through setSelected, which clears the snap target just set: the old code drew the yellow from its parameter
+    // while its flag said no.
+    mSelected = false;
 
-    if (mSelected)
-    {
-        setSelected(false);
-    }
-
-    mOutline->removeChild(mBaseNode);
-    mRootNode->removeChild(mOutline);
-    mRootNode->removeChild(mBaseNode);
-    if (isSnapTarget)
-    {
-        mOutline->setWireframeColor(osg::Vec4f(1, 1, 0, 1));
-        mOutline->addChild(mBaseNode);
-        mRootNode->addChild(mOutline);
-    }
-    else
-        mRootNode->addChild(mBaseNode);
+    mOutlineColour = sSnapTargetColour;
+    updateOutline();
 }
 
 bool CSVRender::Object::getSnapTarget() const
@@ -276,14 +332,56 @@ bool CSVRender::Object::getSnapTarget() const
     return mSnapTarget;
 }
 
-osg::ref_ptr<osg::Group> CSVRender::Object::getRootNode()
+vsg::ref_ptr<vsg::Switch> CSVRender::Object::getRootNode()
 {
     return mRootNode;
 }
 
-osg::ref_ptr<osg::Group> CSVRender::Object::getBaseNode()
+void CSVRender::Object::setHidden(bool hidden)
 {
-    return mBaseNode;
+    mHidden = hidden;
+    // An object whose model is missing or failed to load has no child.
+    if (!mRootNode->children.empty())
+        mRootNode->children[0].mask = hidden ? vsg::MASK_OFF : vsg::MASK_ALL;
+    mHost.requestRedraw();
+}
+
+std::vector<vsg::dvec3> CSVRender::Object::getBoundsCorners()
+{
+    vsg::dvec3 origin;
+    if (!mReferenceId.empty())
+        origin = vsg::dvec3(getPosition().asVec3());
+    if (!mAnimation)
+        return { origin };
+    vsg::ComputeBounds bounds;
+    bounds.useNodeBounds = false;
+    for (auto& child : mAnimation->transform()->children)
+        if (child != mOutline)
+            child->accept(bounds);
+    if (!bounds.bounds.valid())
+        return { origin };
+    std::vector<vsg::dvec3> corners;
+    for (int i = 0; i < 8; ++i)
+        corners.push_back(origin
+            + vsg::dvec3(i & 1 ? bounds.bounds.max.x : bounds.bounds.min.x,
+                i & 2 ? bounds.bounds.max.y : bounds.bounds.min.y, i & 4 ? bounds.bounds.max.z : bounds.bounds.min.z));
+    return corners;
+}
+
+float CSVRender::Object::getBottomOffset()
+{
+    if (!mAnimation)
+        return 0.f;
+    const ESM::Position position = getPosition();
+    vsg::ComputeBounds bounds;
+    bounds.useNodeBounds = false;
+    bounds.matrixStack.emplace_back(
+        vsg::rotate(vsg::dquat(InstanceMath::eulerToQuat(vsg::vec3(position.rot[0], position.rot[1], position.rot[2]))))
+        * vsg::scale(static_cast<double>(getScale())));
+    for (auto& child : mAnimation->transform()->children)
+        if (child != mOutline)
+            child->accept(bounds);
+    return bounds.bounds.valid() ? static_cast<float>(bounds.bounds.min.z) : 0.f;
 }
 
 bool CSVRender::Object::referenceableDataChanged(const QModelIndex& topLeft, const QModelIndex& bottomRight)
@@ -294,8 +392,7 @@ bool CSVRender::Object::referenceableDataChanged(const QModelIndex& topLeft, con
 
     if (index != -1 && index >= topLeft.row() && index <= bottomRight.row())
     {
-        adjustTransform();
-        update();
+        update(true);
         return true;
     }
 
@@ -313,8 +410,7 @@ bool CSVRender::Object::referenceableAboutToBeRemoved(const QModelIndex& parent,
         // Deletion of referenceable-type objects is handled outside of Object.
         if (!mReferenceId.empty())
         {
-            adjustTransform();
-            update();
+            update(true);
             return true;
         }
     }
@@ -342,7 +438,7 @@ bool CSVRender::Object::referenceDataChanged(const QModelIndex& topLeft, const Q
             mReferenceableId
                 = ESM::RefId::stringRefId(references.getData(index, columnIndex).toString().toUtf8().constData());
 
-            update();
+            update(true);
         }
 
         return true;
@@ -353,7 +449,7 @@ bool CSVRender::Object::referenceDataChanged(const QModelIndex& topLeft, const Q
 
 void CSVRender::Object::reloadAssets()
 {
-    update();
+    update(true);
 }
 
 std::string CSVRender::Object::getReferenceId() const
@@ -366,9 +462,9 @@ std::string CSVRender::Object::getReferenceableId() const
     return mReferenceableId.getRefIdString();
 }
 
-osg::ref_ptr<CSVRender::TagBase> CSVRender::Object::getTag() const
+vsg::ref_ptr<CSVRender::TagBase> CSVRender::Object::getTag() const
 {
-    return static_cast<CSVRender::TagBase*>(mBaseNode->getUserData());
+    return mTag;
 }
 
 bool CSVRender::Object::isEdited() const
@@ -503,7 +599,7 @@ void CSVRender::Object::apply(CSMWorld::CommandMacro& commands)
                 static_cast<CSMWorld::Columns::ColumnId>(CSMWorld::Columns::ColumnId_PositionXRot + i));
 
             commands.push(new CSMWorld::ModifyCommand(
-                *model, model->index(recordIndex, column), osg::RadiansToDegrees(mPositionOverride.rot[i])));
+                *model, model->index(recordIndex, column), Misc::VsgMath::radiansToDegrees(mPositionOverride.rot[i])));
         }
     }
 

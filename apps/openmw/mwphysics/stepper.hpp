@@ -3,29 +3,21 @@
 
 #include "trace.h"
 
-class btCollisionObject;
-class btCollisionWorld;
-
-namespace osg
-{
-    class Vec3f;
-}
-
 namespace MWPhysics
 {
     class Stepper
     {
     private:
-        const btCollisionWorld* mColWorld;
-        const btCollisionObject* mColObj;
+        const JPH::PhysicsSystem* mColWorld;
+        JPH::BodyID mColObj;
 
         ActorTracer mTracer, mUpStepper, mDownStepper;
 
     public:
-        Stepper(const btCollisionWorld* colWorld, const btCollisionObject* colObj);
+        Stepper(const JPH::PhysicsSystem* colWorld, JPH::BodyID colObj);
 
-        bool step(osg::Vec3f& position, osg::Vec3f& velocity, float& remainingTime, const bool& onGround,
-            bool firstIteration);
+        bool step(vsg::vec3& position, vsg::vec3& velocity, float& remainingTime, const bool& onGround,
+            bool firstIteration, const int collisionMask);
     };
 }
 

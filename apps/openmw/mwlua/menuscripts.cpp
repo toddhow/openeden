@@ -5,6 +5,9 @@
 
 #include "../mwbase/environment.hpp"
 #include "../mwbase/statemanager.hpp"
+#include "../mwbase/windowmanager.hpp"
+#include "../mwgui/menureplacement.hpp"
+#include "../mwgui/mode.hpp"
 #include "../mwstate/character.hpp"
 
 #include "context.hpp"
@@ -125,6 +128,35 @@ namespace MWLua
         };
 
         api["quit"] = []() { MWBase::Environment::get().getStateManager()->requestQuit(); };
+
+        // Task 0207 (Skyrim SE menus): what a menu script that draws the main menu and the pause menu itself needs.
+        // Underscore names: engine-side switches for game packs' scripts, not part of the documented API.
+        // The engine's own (MyGUI) main menu draws nothing while this is true; its GUI mode still works as before.
+        api["_setMainMenuReplaced"] = [](bool replaced) { MWGui::MenuReplacement::setMainMenuReplaced(replaced); };
+        // Is the engine's main menu mode (a pause, or the start screen with no game) on the GUI stack?
+        api["_mainMenuOpen"]
+            = []() { return MWBase::Environment::get().getWindowManager()->containsMode(MWGui::GM_MainMenu); };
+        // Leaves it: what the engine's "Return" button does.
+        api["_closeMainMenu"] = [context]() {
+            context.mLuaManager->addAction(
+                [] { MWBase::Environment::get().getWindowManager()->removeGuiMode(MWGui::GM_MainMenu); },
+                "Close the main menu");
+        };
+        api["_settingsVisible"]
+            = []() { return MWBase::Environment::get().getWindowManager()->isSettingsWindowVisible(); };
+        api["_toggleSettings"] = [context]() {
+            context.mLuaManager->addAction(
+                [] { MWBase::Environment::get().getWindowManager()->toggleSettingsWindow(); },
+                "Toggle the settings window");
+        };
+        // The tip the engine's loading screen shows (text only; Lua does not run during a load, so the script hands
+        // it over ahead of time).
+        // task 0207: the cell of a save, kept out of getSaves so the public save table stays as OpenMW defines it
+        api["_getSaveCell"] = [](std::string_view dir, std::string_view slotName) -> std::string {
+            const MWState::Slot* slot = findSlot(findCharacter(dir), slotName);
+            return slot ? slot->mProfile.mPlayerCellName : std::string();
+        };
+        api["_setLoadingTip"] = [](std::string_view text) { MWGui::MenuReplacement::setLoadingTip(text); };
 
         return LuaUtil::makeReadOnly(api);
     }

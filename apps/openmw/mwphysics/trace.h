@@ -1,10 +1,19 @@
-#ifndef OENGINE_BULLET_TRACE_H
-#define OENGINE_BULLET_TRACE_H
+#ifndef OENGINE_PHYSICS_ACTOR_TRACE_H
+#define OENGINE_PHYSICS_ACTOR_TRACE_H
 
-#include <osg/Vec3f>
+#include <components/misc/vsgmath.hpp>
 
-class btCollisionObject;
-class btCollisionWorld;
+#include <vsg/maths/vec3.h>
+
+#include <Jolt/Jolt.h>
+#include <Jolt/Physics/Body/BodyID.h>
+#include <Jolt/Physics/Collision/ObjectLayer.h>
+
+namespace JPH
+{
+    class PhysicsSystem;
+    class Body;
+}
 
 namespace MWPhysics
 {
@@ -12,17 +21,18 @@ namespace MWPhysics
 
     struct ActorTracer
     {
-        osg::Vec3f mEndPos;
-        osg::Vec3f mPlaneNormal;
-        osg::Vec3f mHitPoint;
-        const btCollisionObject* mHitObject;
+        vsg::vec3 mEndPos;
+        vsg::vec3 mPlaneNormal;
+        vsg::vec3 mHitPoint;
+        JPH::ObjectLayer mHitObjectLayer;
+        const JPH::Body* mHitObject;
 
         float mFraction;
 
-        void doTrace(const btCollisionObject* actor, const osg::Vec3f& start, const osg::Vec3f& end,
-            const btCollisionWorld* world, bool attemptShortTrace = false);
+        void doTrace(const JPH::BodyID actor, const vsg::vec3& start, const vsg::vec3& end,
+            const JPH::PhysicsSystem* world, const int collisionMask, bool attemptShortTrace = false);
         void findGround(
-            const Actor* actor, const osg::Vec3f& start, const osg::Vec3f& end, const btCollisionWorld* world);
+            const Actor* actor, const vsg::vec3& start, const vsg::vec3& end, const JPH::PhysicsSystem* physicsSystem);
     };
 }
 

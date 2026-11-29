@@ -1,39 +1,53 @@
-/*
- * OpenMW - The completely unofficial reimplementation of Morrowind
- *
- * This file (character.cpp) is part of the OpenMW package.
- *
- * OpenMW is distributed as free software: you can redistribute it
- * and/or modify it under the terms of the GNU General Public License
- * version 3, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful, but
- * WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * version 3 along with this program. If not, see
- * https://www.gnu.org/licenses/ .
- */
-
 #include "character.hpp"
 
 #include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iterator>
+#include <numbers>
+#include <optional>
 #include <unordered_set>
+#include <vector>
 
-#include <components/esm/records.hpp>
+#include <iostream>
+#include <sstream>
+
+#include <components/animation/transform.hpp>
+#include <components/esmbridge/records.hpp>
+#include <components/esmbridge/util.hpp>
+#include <components/misc/constants.hpp>
+#include <components/misc/forcedvariant.hpp>
+#include <components/misc/gameconventions.hpp>
 #include <components/misc/mathutil.hpp>
-#include <components/misc/resourcehelpers.hpp>
 #include <components/misc/rng.hpp>
 #include <components/misc/strings/algorithm.hpp>
 #include <components/misc/strings/conversion.hpp>
+#include <components/mwanimation/effects.hpp>
+#include <components/mwanimation/groups.hpp>
+#include <components/mwanimation/lighteffect.hpp>
+#include <components/mwanimation/play.hpp>
+#include <components/mwanimation/position.hpp>
+#include <components/vsgutil/computetransform.hpp>
 
+#include <components/resource/resourcesystem.hpp>
 #include <components/settings/values.hpp>
+#include <components/vfs/manager.hpp>
 
-#include <components/sceneutil/positionattitudetransform.hpp>
+#include <span>
 
-#include "../mwrender/animation.hpp"
+#include "corpserest.hpp"
+#include "ragdolltrigger.hpp"
+
+#include "../mwrender/actorikcontroller.hpp"
+#include "../mwrender/actorragdolldriver.hpp"
+#include "../mwrender/creativemotiondriver.hpp"
+#include "../mwrender/creativemotionstyle.hpp"
+#include "../mwrender/effect.hpp"
+#include "../mwrender/itemlight.hpp"
+#include "../mwrender/player.hpp"
+#include "../mwrender/transparency.hpp"
 
 #include "../mwbase/environment.hpp"
 #include "../mwbase/luamanager.hpp"
@@ -41,7 +55,10 @@
 #include "../mwbase/soundmanager.hpp"
 #include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
+#include "../mwphysics/actor.hpp"
+#include "../mwphysics/physicssystem.hpp"
 
+#include "../mwworld/cellstore.hpp"
 #include "../mwworld/class.hpp"
 #include "../mwworld/esmstore.hpp"
 #include "../mwworld/inventorystore.hpp"
@@ -50,6 +67,7 @@
 
 #include "actorutil.hpp"
 #include "aicombataction.hpp"
+#include "combat.hpp"
 #include "creaturestats.hpp"
 #include "movement.hpp"
 #include "npcstats.hpp"
@@ -59,6 +77,32 @@
 
 namespace
 {
+    // The styles of task 0053, read once each from the VFS ("styles/<name>.style.json"). Reads happen on the main
+    // thread (createPoseControllers and the console); the profiles are then only read, by animation threads.
+    MWRender::StyleLibrary& styleLibrary()
+    {
+        static MWRender::StyleLibrary library([](const std::string& path) -> std::optional<std::string> {
+            const VFS::Manager* vfs = MWBase::Environment::get().getResourceSystem()->getVFS();
+            const VFS::Path::Normalized normalized(path);
+            if (!vfs->exists(normalized))
+                return std::nullopt;
+            const Files::IStreamPtr stream = vfs->get(normalized);
+            std::ostringstream text;
+            text << stream->rdbuf();
+            return text.str();
+        });
+        return library;
+    }
+
+    struct UpdateEquipment : public MWWorld::InventoryStoreListener
+    {
+        UpdateEquipment(MWAnim::Wielding* w)
+            : actor(w)
+        {
+        }
+        MWAnim::Wielding* actor;
+        void equipmentChanged() override { actor->updateEquipment(); }
+    };
 
     std::string_view getBestAttack(const ESM::Weapon* weapon)
     {
@@ -97,6 +141,10 @@ namespace
                 return CharState_SwimWalkLeft;
             case CharState_SwimRunRight:
                 return CharState_SwimWalkRight;
+            case CharState_RunStart:
+                return CharState_WalkStart;
+            case CharState_RunStop:
+                return CharState_WalkStop;
             default:
                 return state;
         }
@@ -180,6 +228,20 @@ namespace
                 return "swimturnleft";
             case CharState_SwimTurnRight:
                 return "swimturnright";
+            case CharState_WalkStart:
+                return "walkstart";
+            case CharState_RunStart:
+                return "runstart";
+            case CharState_WalkStop:
+                return "walkstop";
+            case CharState_RunStop:
+                return "runstop";
+            case CharState_RunSkid:
+                return "runskid";
+            case CharState_TurnLeft90:
+                return "turnleft90";
+            case CharState_TurnRight90:
+                return "turnright90";
             default:
                 return {};
         }
@@ -262,16 +324,16 @@ namespace
         }
     }
 
-    MWRender::Animation::AnimPriority getIdlePriority(MWMechanics::CharacterState state)
+    MWAnim::Priority getIdlePriority(MWMechanics::CharacterState state)
     {
         using namespace MWMechanics;
-        MWRender::Animation::AnimPriority priority(Priority_Default);
+        MWAnim::Priority priority(Priority_Default);
         switch (state)
         {
             case CharState_IdleSwim:
                 return Priority_SwimIdle;
             case CharState_IdleSneak:
-                priority[MWRender::BoneGroup_LowerBody] = Priority_SneakIdleLowerBody;
+                priority[MWAnim::BoneGroup_LowerBody] = Priority_SneakIdleLowerBody;
                 [[fallthrough]];
             default:
                 return priority;
@@ -322,6 +384,32 @@ namespace
 namespace MWMechanics
 {
 
+    namespace
+    {
+        // Says once per session which of the authored locomotion clips the player's animation has (task 0108). The
+        // choice of those clips is silent when they are missing (the procedural fallback runs), which hid for a long
+        // time that no Morrowind animation file has any of them.
+        void reportAuthoredTransitionClips(const MWAnim::Play& animation)
+        {
+            static std::atomic<bool> reported{ false };
+            if (reported.exchange(true))
+                return;
+            constexpr std::string_view groups[]
+                = { "walkstart", "runstart", "walkstop", "runstop", "runskid", "turnleft90", "turnright90" };
+            std::string found;
+            std::string missing;
+            for (const std::string_view group : groups)
+            {
+                std::string& list = animation.hasAnimation(group) ? found : missing;
+                list += (list.empty() ? "" : ", ") + std::string(group);
+            }
+            Log(Debug::Info) << "Inertial locomotion: authored transition clips found: "
+                             << (found.empty() ? "none" : found)
+                             << "; missing: " << (missing.empty() ? "none" : missing)
+                             << " (a missing clip is replaced by the procedural fallback; see docs/research/0052)";
+        }
+    }
+
     std::string CharacterController::chooseRandomGroup(const std::string& prefix, int* num) const
     {
         auto& prng = MWBase::Environment::get().getWorld()->getPrng();
@@ -331,6 +419,8 @@ namespace MWMechanics
             ++numAnims;
 
         int roll = Misc::Rng::rollDice(numAnims, prng) + 1; // [1, numAnims]
+        if (const int forced = Misc::forcedAnimVariant(); forced > 0 && numAnims > 0)
+            roll = std::min(forced, numAnims); // developer knob, see forcedvariant.hpp
         if (num)
             *num = roll;
         return prefix + std::to_string(roll);
@@ -340,8 +430,7 @@ namespace MWMechanics
     {
         if (anim.empty())
             return;
-        if (mAnimation)
-            mAnimation->disable(anim);
+        mAnimation->disable(anim);
         anim.clear();
     }
 
@@ -380,6 +469,23 @@ namespace MWMechanics
     {
         clearStateAnimation(mCurrentDeath);
         mDeathState = CharState_None;
+        // Task 0106: an actor that is alive again is not a ragdoll (resurrect is the caller). The bones are written
+        // by the animation from the next frame on. mRagdollTried stays: a second death gets a ragdoll again, through
+        // mSawAlive, only if the setting allows and nothing is left of the first.
+        if (mRagdollDriver || mRagdollTried)
+        {
+            mRagdollDriver.reset();
+            mRagdollTried = false;
+            mSawAlive = true;
+            mRagdollHandle = {};
+            mCorpseRestDone = false;
+            mVelocityTracker.reset();
+            if (MWBase::World* world = MWBase::Environment::get().getWorld())
+            {
+                if (MWPhysics::PhysicsSystem* physics = world->getPhysicsSystem())
+                    physics->stopActorRagdoll(mPtr);
+            }
+        }
     }
 
     void CharacterController::refreshHitRecoilAnims()
@@ -430,7 +536,7 @@ namespace MWMechanics
         if (!knockout && !knockdown && !recovery && !block)
             return;
 
-        MWRender::Animation::AnimPriority priority(Priority_Knockdown);
+        MWAnim::Priority priority(Priority_Knockdown);
         std::string_view startKey = "start";
         std::string_view stopKey = "stop";
         if (knockout)
@@ -451,8 +557,8 @@ namespace MWMechanics
         {
             mHitState = CharState_Block;
             priority = Priority_Hit;
-            priority[MWRender::BoneGroup_LeftArm] = Priority_Block;
-            priority[MWRender::BoneGroup_LowerBody] = Priority_WeaponLowerBody;
+            priority[MWAnim::BoneGroup_LeftArm] = Priority_Block;
+            priority[MWAnim::BoneGroup_LowerBody] = Priority_WeaponLowerBody;
             startKey = "block start";
             stopKey = "block stop";
         }
@@ -475,7 +581,7 @@ namespace MWMechanics
             {
                 mUpperBodyState = UpperBodyState::WeaponEquipped;
                 if (mWeaponType > ESM::Weapon::None)
-                    mAnimation->showWeapons(true);
+                    showWeapons(true);
             }
             else if (mUpperBodyState < UpperBodyState::WeaponEquipped)
             {
@@ -489,7 +595,7 @@ namespace MWMechanics
             return;
         }
 
-        playBlendedAnimation(mCurrentHit, priority, MWRender::BlendMask_All, true, 1, startKey, stopKey, 0.0f,
+        playBlendedAnimation(mCurrentHit, priority, MWAnim::BlendMask_All, true, 1, startKey, stopKey, 0.0f,
             std::numeric_limits<uint32_t>::max());
     }
 
@@ -509,7 +615,7 @@ namespace MWMechanics
         std::string_view weapShortGroup = getWeaponShortGroup(mWeaponType);
         std::string jumpAnimName = "jump";
         jumpAnimName += weapShortGroup;
-        MWRender::Animation::BlendMask jumpmask = MWRender::BlendMask_All;
+        MWAnim::BlendMask jumpmask = MWAnim::BlendMask_All;
         if (!weapShortGroup.empty() && !mAnimation->hasAnimation(jumpAnimName))
             jumpAnimName = fallbackShortWeaponGroup("jump", &jumpmask);
 
@@ -547,7 +653,7 @@ namespace MWMechanics
                 return false;
 
             mAnimation->play(
-                "containeropen", Priority_Scripted, MWRender::BlendMask_All, false, 1.0f, "start", "stop", 0.f, 0);
+                "containeropen", Priority_Scripted, MWAnim::BlendMask_All, false, 1.0f, "start", "stop", 0.f, 0);
             if (mAnimation->isPlaying("containeropen"))
                 return false;
         }
@@ -567,7 +673,7 @@ namespace MWMechanics
             if (animPlaying)
                 startPoint = 1.f - complete;
 
-            mAnimation->play("containerclose", Priority_Scripted, MWRender::BlendMask_All, false, 1.0f, "start", "stop",
+            mAnimation->play("containerclose", Priority_Scripted, MWAnim::BlendMask_All, false, 1.0f, "start", "stop",
                 startPoint, 0);
         }
     }
@@ -602,12 +708,12 @@ namespace MWMechanics
     }
 
     std::string CharacterController::fallbackShortWeaponGroup(
-        const std::string& baseGroupName, MWRender::Animation::BlendMask* blendMask) const
+        const std::string& baseGroupName, MWAnim::BlendMask* blendMask) const
     {
         if (!isRealWeapon(mWeaponType))
         {
             if (blendMask != nullptr)
-                *blendMask = MWRender::BlendMask_LowerBody;
+                *blendMask = MWAnim::BlendMask_LowerBody;
 
             return baseGroupName;
         }
@@ -626,24 +732,24 @@ namespace MWMechanics
 
         // Special case for crossbows - we should apply 1h animations a fallback only for lower body
         if (mWeaponType == ESM::Weapon::MarksmanCrossbow && blendMask != nullptr)
-            *blendMask = MWRender::BlendMask_LowerBody;
+            *blendMask = MWAnim::BlendMask_LowerBody;
 
         if (!mAnimation->hasAnimation(groupName))
         {
             groupName = baseGroupName;
             if (blendMask != nullptr)
-                *blendMask = MWRender::BlendMask_LowerBody;
+                *blendMask = MWAnim::BlendMask_LowerBody;
         }
 
         return groupName;
     }
 
-    void CharacterController::refreshMovementAnims(CharacterState movement, bool force)
+    void CharacterController::refreshMovementAnims(CharacterState movementState, bool force)
     {
-        if (movement == mMovementState && !force)
+        if (movementState == mMovementState && !force)
             return;
 
-        std::string_view movementAnimGroup = movementStateToAnimGroup(movement);
+        std::string_view movementAnimGroup = movementStateToAnimGroup(movementState);
 
         if (movementAnimGroup.empty())
         {
@@ -654,7 +760,8 @@ namespace MWMechanics
         }
         std::string movementAnimName{ movementAnimGroup };
 
-        mMovementState = movement;
+        CharacterState prevMovementState = mMovementState;
+        mMovementState = movementState;
         std::string::size_type swimpos = movementAnimName.find("swim");
         if (!mAnimation->hasAnimation(movementAnimName))
         {
@@ -665,7 +772,7 @@ namespace MWMechanics
             }
         }
 
-        MWRender::Animation::BlendMask movemask = MWRender::BlendMask_All;
+        MWAnim::BlendMask movemask = MWAnim::BlendMask_All;
 
         std::string_view weapShortGroup = getWeaponShortGroup(mWeaponType);
 
@@ -699,7 +806,6 @@ namespace MWMechanics
             std::string::size_type runpos = movementAnimName.find("run");
             if (runpos != std::string::npos)
                 movementAnimName.replace(runpos, 3, "walk");
-
             if (!mAnimation->hasAnimation(movementAnimName))
             {
                 if (!mCurrentMovement.empty())
@@ -709,10 +815,16 @@ namespace MWMechanics
             }
         }
 
-        // If we're playing the same animation, start it from the point it ended
+        // If we're playing the same animation, or transitioning between equivalent walk/run cycles,
+        // synchronize phase to prevent foot sliding or sudden pose discontinuities.
         float startpoint = 0.f;
-        if (!mCurrentMovement.empty() && movementAnimName == mCurrentMovement)
-            mAnimation->getInfo(mCurrentMovement, &startpoint);
+        if (!mCurrentMovement.empty())
+        {
+            if (movementAnimName == mCurrentMovement)
+                mAnimation->getInfo(mCurrentMovement, &startpoint);
+            else if (runStateToWalkState(prevMovementState) == runStateToWalkState(movementState))
+                mAnimation->getInfo(mCurrentMovement, &startpoint);
+        }
 
         mMovementAnimationHasMovement = true;
 
@@ -756,8 +868,12 @@ namespace MWMechanics
             }
         }
 
-        playBlendedAnimation(mCurrentMovement, Priority_Movement, movemask, false, 1.f, "start", "stop", startpoint,
-            std::numeric_limits<uint32_t>::max(), true);
+        bool isTransition = isTransitionMovementState(mMovementState);
+        uint32_t numLoops = isTransition ? 0 : std::numeric_limits<uint32_t>::max();
+        bool autodisable = isTransition;
+
+        playBlendedAnimation(mCurrentMovement, Priority_Movement, movemask, autodisable, 1.f, "start", "stop",
+            startpoint, numLoops, true);
     }
 
     void CharacterController::refreshIdleAnims(CharacterState idle, bool force)
@@ -784,7 +900,7 @@ namespace MWMechanics
             return;
         }
 
-        MWRender::Animation::AnimPriority priority = getIdlePriority(mIdleState);
+        MWAnim::Priority priority = getIdlePriority(mIdleState);
         size_t numLoops = std::numeric_limits<uint32_t>::max();
 
         // Only play "idleswim" or "idlesneak" if they exist. Otherwise, fallback to
@@ -828,12 +944,12 @@ namespace MWMechanics
 
         clearStateAnimation(mCurrentIdle);
         mCurrentIdle = std::move(idleGroup);
-        playBlendedAnimation(mCurrentIdle, priority, MWRender::BlendMask_All, false, 1.0f, "start", "stop", startPoint,
+        playBlendedAnimation(mCurrentIdle, priority, MWAnim::BlendMask_All, false, 1.0f, "start", "stop", startPoint,
             static_cast<uint32_t>(numLoops), true);
     }
 
     void CharacterController::refreshCurrentAnims(
-        CharacterState idle, CharacterState movement, JumpingState jump, bool force)
+        CharacterState idle, CharacterState movementState, JumpingState jump, bool force)
     {
         // If the current animation is scripted, do not touch it
         if (isScriptedAnimPlaying())
@@ -841,7 +957,7 @@ namespace MWMechanics
 
         refreshHitRecoilAnims();
         refreshJumpAnims(jump, force);
-        refreshMovementAnims(movement, force);
+        refreshMovementAnims(movementState, force);
 
         // idle handled last as it can depend on the other states
         refreshIdleAnims(idle, force);
@@ -864,7 +980,7 @@ namespace MWMechanics
         resetCurrentJumpState();
 
         playBlendedAnimation(
-            mCurrentDeath, Priority_Death, MWRender::BlendMask_All, false, 1.0f, "start", "stop", startpoint, 0);
+            mCurrentDeath, Priority_Death, MWAnim::BlendMask_All, false, 1.0f, "start", "stop", startpoint, 0);
     }
 
     CharacterState CharacterController::chooseRandomDeathState() const
@@ -912,18 +1028,26 @@ namespace MWMechanics
         return result;
     }
 
-    CharacterController::CharacterController(const MWWorld::Ptr& ptr, MWRender::Animation& anim)
+    CharacterController::CharacterController(const MWWorld::Ptr& ptr, MWAnim::Object* anim)
         : mPtr(ptr)
-        , mAnimation(&anim)
+        , mWeapon(MWWorld::Ptr())
+        , mAnimation(anim->animation.get())
+        , mObject(anim)
+        , mActor(dynamic_cast<MWAnim::Actor*>(anim))
+        , mWielding(dynamic_cast<MWAnim::Wielding*>(mActor))
+        , mNpc(dynamic_cast<MWRender::Npc*>(mWielding))
+        , mPlayer(dynamic_cast<MWRender::Player*>(mNpc))
     {
-        mAnimation->setTextKeyListener(this);
-
         const MWWorld::Class& cls = mPtr.getClass();
-        if (cls.isActor())
+        if (mActor)
         {
             /* Accumulate along X/Y only for now, until we can figure out how we should
              * handle knockout and death which moves the character down. */
-            mAnimation->setAccumulation(osg::Vec3f(1.0f, 1.0f, 0.0f));
+            mAnimation->setAccumulation({ 1.0f, 1.0f, 0.0f });
+
+            createPoseControllers();
+
+            MWRender::addItemLightsAndListener(*mObject, cls.getContainerStore(mPtr));
 
             if (cls.hasInventoryStore(mPtr))
             {
@@ -936,17 +1060,9 @@ namespace MWMechanics
 
                 if (mWeaponType != ESM::Weapon::None && mWeaponType != ESM::Weapon::Spell
                     && mWeaponType != ESM::Weapon::HandToHand)
-                {
-                    mAnimation->showWeapons(true);
-                    // Note: controllers for ranged weapon should use time for beginning of animation to play shooting
-                    // properly, for other weapons they should use absolute time. Some mods rely on this behaviour (to
-                    // rotate throwing projectiles, for example)
-                    ESM::WeaponType::Class weaponClass = getWeaponType(mWeaponType)->mWeaponClass;
-                    bool useRelativeDuration = weaponClass == ESM::WeaponType::Ranged;
-                    mAnimation->setWeaponGroup(mCurrentWeapon, useRelativeDuration);
-                }
+                    showWeapons(true);
 
-                mAnimation->showCarriedLeft(updateCarriedLeftVisible(mWeaponType));
+                showCarriedLeft(updateCarriedLeftVisible(mWeaponType));
             }
 
             if (!cls.getCreatureStats(mPtr).isDead())
@@ -976,18 +1092,85 @@ namespace MWMechanics
         else
         {
             /* Don't accumulate with non-actors. */
-            mAnimation->setAccumulation(osg::Vec3f(0.f, 0.f, 0.f));
+            mAnimation->setAccumulation({ 0.f, 0.f, 0.f });
 
             mIdleState = CharState_Idle;
         }
+
+        if (mWielding)
+            mPtr.getClass().getInventoryStore(mPtr).setInvListener(new UpdateEquipment(mWielding));
 
         // Do not update animation status for dead actors
         if (mDeathState == CharState_None && (!cls.isActor() || !cls.getCreatureStats(mPtr).isDead()))
             refreshCurrentAnims(mIdleState, mMovementState, mJumpState, true);
 
         mAnimation->runAnimation(0.f);
-
         unpersistAnimationState();
+    }
+
+    namespace
+    {
+        // Task 0071. One cache for all actors; only the main thread (CharacterController::update) touches it.
+        ::Face::SpeechCurveCache& speechCurveCache()
+        {
+            static ::Face::SpeechCurveCache cache;
+            return cache;
+        }
+
+        std::optional<std::vector<std::uint8_t>> readVfsFile(std::string_view path)
+        {
+            try
+            {
+                const VFS::Manager* vfs = MWBase::Environment::get().getResourceSystem()->getVFS();
+                const Files::IStreamPtr stream = vfs->find(VFS::Path::Normalized(path));
+                if (stream == nullptr)
+                    return std::nullopt;
+                return std::vector<std::uint8_t>(
+                    std::istreambuf_iterator<char>(*stream), std::istreambuf_iterator<char>());
+            }
+            catch (const std::exception& e)
+            {
+                Log(Debug::Warning) << "Facial curves: could not read " << path << ": " << e.what();
+                return std::nullopt;
+            }
+        }
+
+        const ::Face::ReadFile& speechReader()
+        {
+            static const ::Face::ReadFile reader = readVfsFile; // built once: no std::function per frame
+            return reader;
+        }
+
+        bool faceTraceRequested()
+        {
+            static const bool requested = std::getenv("OPENEDEN_FACE_TRACE") != nullptr;
+            return requested;
+        }
+    }
+
+    void CharacterController::updateFacialSpeech()
+    {
+        // Main thread. With the setting off this only undoes a speech frame left from when it was on.
+        if (!Settings::face().mSpeechCurves)
+        {
+            mSpeech.reset();
+            mNpc->setFacialSpeech({});
+            return;
+        }
+        if (!mSpeech)
+            mSpeech = std::make_unique<::Face::SpeechPlayback>();
+        std::string_view file;
+        float seconds = 0.f;
+        std::string warning;
+        const bool saying = MWBase::Environment::get().getSoundManager()->getSayPlayback(mPtr, file, seconds);
+        const ::Face::SpeechFrame frame = mSpeech->update(
+            speechCurveCache(), speechReader(), saying ? file : std::string_view(), seconds, &warning);
+        if (!warning.empty())
+            Log(Debug::Warning) << "Facial curves: " << warning;
+        mNpc->setFacialSpeech(frame);
+        if (faceTraceRequested() && saying)
+            Log(Debug::Info) << "FACETRACE " << file << " t=" << seconds << " active=" << frame.mActive
+                             << " talk=" << frame.mTalk << " blink=" << frame.mBlink;
     }
 
     CharacterController::~CharacterController()
@@ -997,16 +1180,66 @@ namespace MWMechanics
 
     void CharacterController::detachAnimation()
     {
-        if (mAnimation)
+        if (!mAnimation)
+            return;
+
+        mIkController.reset();
+        mRagdollDriver.reset();
+        if (mPoseDriver)
         {
-            persistAnimationState();
-            mAnimation->setTextKeyListener(nullptr);
-            mAnimation = nullptr;
+            reportPoseComparison();
+            mPoseDriver.reset();
+            mAnimation->updateBones = true;
         }
+        persistAnimationState();
+
+        // OpenEden: loading a game while one is running clears the world first and the mechanics after, so the actor's
+        // custom data (its inventory) may be gone by now. Asking for the store would make a new one, which fills itself
+        // from the ESM data and throws (Class::getServices) inside this destructor: the game aborted on quickload. An
+        // actor with no custom data has no store and so no listener to remove.
+        const bool hasStore = mPtr.getRefData().getCustomData() != nullptr;
+        if (mActor && hasStore)
+            MWRender::removeListener(mPtr.getClass().getContainerStore(mPtr));
+        if (mWielding && hasStore)
+        {
+            delete mPtr.getClass().getInventoryStore(mPtr).getInvListener();
+            mPtr.getClass().getInventoryStore(mPtr).setInvListener(nullptr);
+        }
+
+        mAnimation = nullptr;
+        mObject = nullptr;
+        mActor = nullptr;
+        mWielding = nullptr;
+        mNpc = nullptr;
+        mPlayer = nullptr;
+    }
+
+    void CharacterController::handleTextKeys()
+    {
+        if (!mAnimation)
+            return;
+        for (auto& evt : mAnimation->encounteredTags)
+        {
+            try
+            {
+                handleTextKey(evt.groupname, evt.key, evt.map);
+            }
+            catch (std::exception& e)
+            {
+                std::cerr << "Error handling text key: " << e.what() << std::endl;
+            }
+        }
+        mAnimation->encounteredTags.clear();
+
+        // Animations end on update threads too; report them to Lua here, on the main thread, after their text keys.
+        for (const MWAnim::Play::EndedEvent& ended : mAnimation->endedAnimations)
+            MWBase::Environment::get().getLuaManager()->animationEnded(
+                mPtr, ended.groupname, ended.time, ended.completion, ended.startKey, ended.stopKey);
+        mAnimation->endedAnimations.clear();
     }
 
     void CharacterController::handleTextKey(
-        std::string_view groupname, SceneUtil::TextKeyMap::ConstIterator key, const SceneUtil::TextKeyMap& map)
+        std::string_view groupname, Anim::Tags::ConstIterator key, const Anim::Tags& map)
     {
         if (!mAnimation)
             return;
@@ -1074,16 +1307,16 @@ namespace MWMechanics
         if (action == "equip attach")
         {
             if (groupname == "shield")
-                mAnimation->showCarriedLeft(true);
+                showCarriedLeft(true);
             else if (mUpperBodyState == UpperBodyState::Equipping)
-                mAnimation->showWeapons(true);
+                showWeapons(true);
         }
         else if (action == "unequip detach")
         {
             if (groupname == "shield")
-                mAnimation->showCarriedLeft(false);
+                showCarriedLeft(false);
             else if (mUpperBodyState == UpperBodyState::Unequipping)
-                mAnimation->showWeapons(false);
+                showWeapons(false);
         }
         else if (action == "chop hit" || action == "slash hit" || action == "thrust hit" || action == "hit")
         {
@@ -1150,18 +1383,18 @@ namespace MWMechanics
             }
         }
         else if (action == "shoot attach")
-            mAnimation->attachArrow();
+            showAmmo(true);
         else if (action == "shoot release")
         {
             // See notes for melee release above
             if (mReadyToHit)
             {
-                mAnimation->releaseArrow(mAttackStrength);
+                releaseShot();
                 mReadyToHit = false;
             }
         }
         else if (action == "shoot follow attach")
-            mAnimation->attachArrow();
+            showAmmo(true);
         // Make sure this key is actually for the RangeType we are casting. The flame atronach has
         // the same animation for all range types, so there are 3 "release" keys on the same time, one for each range
         // type.
@@ -1179,6 +1412,8 @@ namespace MWMechanics
     void CharacterController::updatePtr(const MWWorld::Ptr& ptr)
     {
         mPtr = ptr;
+        if (mIkController)
+            mIkController->updatePtr(ptr);
     }
 
     void CharacterController::updateIdleStormState(bool inwater) const
@@ -1197,15 +1432,14 @@ namespace MWMechanics
         const auto world = MWBase::Environment::get().getWorld();
         if (world->isInStorm())
         {
-            osg::Vec3f stormDirection = world->getStormDirection();
-            osg::Vec3f characterDirection = mPtr.getRefData().getBaseNode()->getAttitude() * osg::Vec3f(0, 1, 0);
-            stormDirection.normalize();
-            characterDirection.normalize();
-            if (stormDirection * characterDirection < -0.5f)
+            vsg::vec3 stormDirection = world->getStormDirection();
+            Misc::VsgMath::normalizeInPlace(stormDirection);
+            auto characterDirection = MWAnim::forward(mPtr.getRefData().getPosition());
+            if (vsg::dot(stormDirection, characterDirection) < -0.5f)
             {
                 if (!animPlaying)
                 {
-                    int mask = MWRender::BlendMask_Torso | MWRender::BlendMask_RightArm;
+                    int mask = MWAnim::BlendMask_Torso | MWAnim::BlendMask_RightArm;
                     playBlendedAnimation("idlestorm", Priority_Storm, mask, true, 1.0f, "start", "stop", 0.0f,
                         std::numeric_limits<uint32_t>::max(), true);
                 }
@@ -1223,12 +1457,21 @@ namespace MWMechanics
         }
     }
 
+    bool CharacterController::useShieldAnimations() const
+    {
+        return mWielding && mWielding->canAnimateShield() && mAnimation->getTextKeyTime("shield: equip attach") >= 0
+            && mAnimation->getTextKeyTime("shield: unequip detach") >= 0;
+    }
+
     bool CharacterController::updateCarriedLeftVisible(const int weaptype) const
     {
+        if (mWielding && mWielding->hasSheathedShield())
+            return false;
+
         // Shields/torches shouldn't be visible during any operation involving two hands
         // There seems to be no text keys for this purpose, except maybe for "[un]equip start/stop",
         // but they are also present in weapon drawing animation.
-        return mAnimation->updateCarriedLeftVisible(weaptype);
+        return !(getWeaponType(weaptype)->mFlags & ESM::WeaponType::TwoHanded);
     }
 
     float CharacterController::calculateWindUp() const
@@ -1338,7 +1581,7 @@ namespace MWMechanics
                 if (mAnimation->isPlaying("shield"))
                     mAnimation->disable("shield");
 
-                playBlendedAnimation("torch", Priority_Torch, MWRender::BlendMask_LeftArm, false, 1.0f, "start", "stop",
+                playBlendedAnimation("torch", Priority_Torch, MWAnim::BlendMask_LeftArm, false, 1.0f, "start", "stop",
                     0.0f, std::numeric_limits<uint32_t>::max(), true);
             }
             else if (mAnimation->isPlaying("torch"))
@@ -1347,13 +1590,13 @@ namespace MWMechanics
             }
         }
 
-        MWRender::Animation::AnimPriority priorityWeapon(Priority_Default);
+        MWAnim::Priority priorityWeapon(Priority_Default);
         if (cls.isBipedal(mPtr))
         {
             // For bipeds, blend weapon animations with lower body animations with higher priority
             // For non-bipeds, movement takes priority
             priorityWeapon = Priority_Weapon;
-            priorityWeapon[MWRender::BoneGroup_LowerBody] = Priority_WeaponLowerBody;
+            priorityWeapon[MWAnim::BoneGroup_LowerBody] = Priority_WeaponLowerBody;
         }
 
         bool forcestateupdate = false;
@@ -1372,8 +1615,13 @@ namespace MWMechanics
                 mAnimation->disable(mCurrentWeapon);
             mUpperBodyState = UpperBodyState::WeaponEquipped;
             setAttackingOrSpell(false);
-            mAnimation->showWeapons(true);
+            showWeapons(true);
         }
+
+        // openeden-vsg: vsgopenmw's renderer does not attach a bolt when a crossbow is equipped, so show it here.
+        if (ammunition && weaptype == ESM::Weapon::MarksmanCrossbow && mWeaponType != ESM::Weapon::MarksmanCrossbow
+            && mUpperBodyState >= UpperBodyState::Equipping)
+            showAmmo(true);
 
         if (!isKnockedOut() && !isKnockedDown() && !isRecovery())
         {
@@ -1387,29 +1635,29 @@ namespace MWMechanics
                 {
                     // Note: we do not disable the weapon unequipping animation automatically to avoid body desync
                     weapgroup = getWeaponAnimation(mWeaponType);
-                    int unequipMask = MWRender::BlendMask_All;
+                    int unequipMask = MWAnim::BlendMask_All;
                     mUpperBodyState = UpperBodyState::Unequipping;
-                    bool useShieldAnims = mAnimation->useShieldAnimations();
+                    const bool useShieldAnims = useShieldAnimations();
                     if (useShieldAnims && mWeaponType != ESM::Weapon::HandToHand && mWeaponType != ESM::Weapon::Spell
                         && !(mWeaponType == ESM::Weapon::None && weaptype == ESM::Weapon::Spell))
                     {
-                        unequipMask = unequipMask | ~MWRender::BlendMask_LeftArm;
+                        unequipMask = unequipMask | ~MWAnim::BlendMask_LeftArm;
                         mAnimation->disable("shield");
-                        playBlendedAnimation("shield", Priority_Block, MWRender::BlendMask_LeftArm, true, 1.0f,
+                        playBlendedAnimation("shield", Priority_Block, MWAnim::BlendMask_LeftArm, true, 1.0f,
                             "unequip start", "unequip stop", 0.0f, 0);
                     }
                     else if (mWeaponType == ESM::Weapon::HandToHand)
-                        mAnimation->showCarriedLeft(false);
+                        showCarriedLeft(false);
 
                     mAnimation->disable(weapgroup);
                     playBlendedAnimation(
                         weapgroup, priorityWeapon, unequipMask, false, 1.0f, "unequip start", "unequip stop", 0.0f, 0);
 
-                    mAnimation->detachArrow();
+                    showAmmo(false);
 
                     // If we do not have the "unequip detach" key, hide weapon manually.
                     if (mAnimation->getTextKeyTime(weapgroup + ": unequip detach") < 0)
-                        mAnimation->showWeapons(false);
+                        showWeapons(false);
                 }
 
                 if (downSoundId && !downSoundId->empty())
@@ -1427,18 +1675,11 @@ namespace MWMechanics
                 if (weaptype != mWeaponType && mUpperBodyState <= UpperBodyState::WeaponEquipped)
                 {
                     forcestateupdate = true;
-                    bool useShieldAnims = mAnimation->useShieldAnimations();
+                    const bool useShieldAnims = useShieldAnimations();
                     if (!useShieldAnims)
-                        mAnimation->showCarriedLeft(updateCarriedLeftVisible(weaptype));
+                        showCarriedLeft(updateCarriedLeftVisible(weaptype));
 
                     weapgroup = getWeaponAnimation(weaptype);
-
-                    // Note: controllers for ranged weapon should use time for beginning of animation to play shooting
-                    // properly, for other weapons they should use absolute time. Some mods rely on this behaviour (to
-                    // rotate throwing projectiles, for example)
-                    ESM::WeaponType::Class weaponClass = getWeaponType(weaptype)->mWeaponClass;
-                    bool useRelativeDuration = weaponClass == ESM::WeaponType::Ranged;
-                    mAnimation->setWeaponGroup(weapgroup, useRelativeDuration);
 
                     if (!isStillWeapon)
                     {
@@ -1446,15 +1687,15 @@ namespace MWMechanics
                             mAnimation->disable(mCurrentWeapon);
                         if (weaptype != ESM::Weapon::None)
                         {
-                            mAnimation->showWeapons(false);
-                            int equipMask = MWRender::BlendMask_All;
+                            showWeapons(false);
+                            int equipMask = MWAnim::BlendMask_All;
                             mUpperBodyState = UpperBodyState::Equipping;
                             mResetIdleOnAttackEnd = true;
                             if (useShieldAnims && weaptype != ESM::Weapon::Spell)
                             {
-                                equipMask = equipMask | ~MWRender::BlendMask_LeftArm;
+                                equipMask = equipMask | ~MWAnim::BlendMask_LeftArm;
                                 mAnimation->disable("shield");
-                                playBlendedAnimation("shield", Priority_Block, MWRender::BlendMask_LeftArm, true, 1.0f,
+                                playBlendedAnimation("shield", Priority_Block, MWAnim::BlendMask_LeftArm, true, 1.0f,
                                     "equip start", "equip stop", 0.0f, 0);
                             }
 
@@ -1468,7 +1709,7 @@ namespace MWMechanics
                             if (weaptype != ESM::Weapon::Spell
                                 && mAnimation->getTextKeyTime(weapgroup + ": equip attach") < 0)
                             {
-                                mAnimation->showWeapons(true);
+                                showWeapons(true);
                             }
 
                             if (!mWeapon.isEmpty() && mWeaponType != ESM::Weapon::HandToHand && isRealWeapon(weaptype))
@@ -1608,19 +1849,10 @@ namespace MWMechanics
                                 const ESM::MagicEffect* effect = store.get<ESM::MagicEffect>().find(
                                     effects->back().mData.mEffectID); // use last effect of list for color of VFX_Hands
 
-                                const ESM::Static* castStatic
-                                    = world->getStore().get<ESM::Static>().find(ESM::RefId::stringRefId("VFX_Hands"));
-
-                                const VFS::Path::Normalized castStaticModel
-                                    = Misc::ResourceHelpers::correctMeshPath(VFS::Path::Normalized(castStatic->mModel));
-
-                                if (mAnimation->getNode("Bip01 L Hand"))
-                                    mAnimation->addEffect(
-                                        castStaticModel.value(), "", false, "Bip01 L Hand", effect->mParticle);
-
-                                if (mAnimation->getNode("Bip01 R Hand"))
-                                    mAnimation->addEffect(
-                                        castStaticModel.value(), "", false, "Bip01 R Hand", effect->mParticle);
+                                // A hand without a bone gets no effect, as in OpenMW 0.51.
+                                const ESM::RefId castStatic = ESM::RefId::stringRefId("VFX_Hands");
+                                MWRender::addEffect(mPtr, castStatic, {}, false, "Bip01 L Hand", effect->mParticle);
+                                MWRender::addEffect(mPtr, castStatic, {}, false, "Bip01 R Hand", effect->mParticle);
                             }
                             // first effect used for casting animation
                             const ESM::ENAMstruct& firstEffect = effects->front().mData;
@@ -1655,7 +1887,7 @@ namespace MWMechanics
                                 startKey = mAttackType + " start";
                                 stopKey = mAttackType + " stop";
                             }
-                            playBlendedAnimation(mCurrentWeapon, priorityWeapon, MWRender::BlendMask_All, false, 1,
+                            playBlendedAnimation(mCurrentWeapon, priorityWeapon, MWAnim::BlendMask_All, false, 1,
                                 startKey, stopKey, 0.0f, 0);
                             mUpperBodyState = UpperBodyState::Casting;
                         }
@@ -1712,9 +1944,9 @@ namespace MWMechanics
                     // but the attack animation might be cancelled in a myriad different ways.
                     mAttackSuccess = false;
                     mAttackVictim = MWWorld::Ptr();
-                    mAttackHitPos = osg::Vec3f();
+                    mAttackHitPos = vsg::vec3();
 
-                    playBlendedAnimation(mCurrentWeapon, priorityWeapon, MWRender::BlendMask_All, false, weapSpeed,
+                    playBlendedAnimation(mCurrentWeapon, priorityWeapon, MWAnim::BlendMask_All, false, weapSpeed,
                         startKey, stopKey, 0.0f, 0);
                 }
             }
@@ -1782,7 +2014,7 @@ namespace MWMechanics
                 }
 
                 mAnimation->disable(mCurrentWeapon);
-                playBlendedAnimation(mCurrentWeapon, priorityWeapon, MWRender::BlendMask_All, false, weapSpeed,
+                playBlendedAnimation(mCurrentWeapon, priorityWeapon, MWAnim::BlendMask_All, false, weapSpeed,
                     mAttackType + " max attack", mAttackType + ' ' + hit, startPoint, 0);
             }
 
@@ -1807,7 +2039,7 @@ namespace MWMechanics
 
                 if (animPlaying)
                     mAnimation->disable(mCurrentWeapon);
-                playBlendedAnimation(mCurrentWeapon, priorityWeapon, MWRender::BlendMask_All, false, weapSpeed,
+                playBlendedAnimation(mCurrentWeapon, priorityWeapon, MWAnim::BlendMask_All, false, weapSpeed,
                     mAttackType + ' ' + start, mAttackType + ' ' + stop, 0.0f, 0);
                 mUpperBodyState = UpperBodyState::AttackEnd;
 
@@ -1824,7 +2056,7 @@ namespace MWMechanics
                 || mUpperBodyState == UpperBodyState::Casting)
             {
                 if (ammunition && mWeaponType == ESM::Weapon::MarksmanCrossbow)
-                    mAnimation->attachArrow();
+                    showAmmo(true);
 
                 // Cancel stagger animation at the end of an attack to avoid abrupt transitions
                 // in favor of a different abrupt transition, like Morrowind
@@ -1844,7 +2076,7 @@ namespace MWMechanics
                         forcestateupdate = true;
                         mWeaponType = weaptype;
                         mCurrentWeapon = getWeaponAnimation(mWeaponType);
-                        mAnimation->showWeapons(false);
+                        showWeapons(false);
                     }
                 }
                 // We should not break swim and sneak animations
@@ -1863,11 +2095,11 @@ namespace MWMechanics
             }
         }
 
-        mAnimation->setPitchFactor(0.f);
+        mActor->spinePitchFactor = 0;
         if (mUpperBodyState > UpperBodyState::WeaponEquipped
             && (weapclass == ESM::WeaponType::Ranged || weapclass == ESM::WeaponType::Thrown))
         {
-            mAnimation->setPitchFactor(1.f);
+            mActor->spinePitchFactor = 1;
 
             // A smooth transition can be provided if a pre-wind-up section is defined. Random attack animations never
             // have one.
@@ -1877,20 +2109,21 @@ namespace MWMechanics
                 float minAttackTime = mAnimation->getTextKeyTime(mCurrentWeapon + ": " + mAttackType + " min attack");
                 float startTime = mAnimation->getTextKeyTime(mCurrentWeapon + ": " + mAttackType + " start");
                 if (startTime <= currentTime && currentTime < minAttackTime)
-                    mAnimation->setPitchFactor((currentTime - startTime) / (minAttackTime - startTime));
+                    mActor->spinePitchFactor = (currentTime - startTime) / (minAttackTime - startTime);
             }
             else if (mUpperBodyState == UpperBodyState::AttackEnd)
             {
                 // technically we do not need a pitch for crossbow reload animation,
                 // but we should avoid abrupt repositioning
                 if (mWeaponType == ESM::Weapon::MarksmanCrossbow)
-                    mAnimation->setPitchFactor(std::max(0.f, 1.f - complete * 10.f));
+                    mActor->spinePitchFactor = std::max(0.f, 1.f - complete * 10.f);
                 else
-                    mAnimation->setPitchFactor(1.f - complete);
+                    mActor->spinePitchFactor = 1.f - complete;
             }
         }
 
-        mAnimation->setAccurateAiming(mUpperBodyState > UpperBodyState::WeaponEquipped);
+        if (mPlayer)
+            mPlayer->accurateAiming = mUpperBodyState > UpperBodyState::WeaponEquipped;
 
         return forcestateupdate;
     }
@@ -1910,7 +2143,7 @@ namespace MWMechanics
             if (shouldPlayOrRestart || !mAnimQueue.front().mScripted
                 || (mAnimQueue.front().mLoopCount == 0 && mAnimQueue.front().mLooping))
             {
-                mAnimation->setPlayScriptedOnly(false);
+                setPlayScriptedOnly(false);
                 mAnimation->disable(mAnimQueue.front().mGroup);
                 mAnimQueue.pop_front();
                 shouldPlayOrRestart = true;
@@ -1947,37 +2180,59 @@ namespace MWMechanics
             clearStateAnimation(mCurrentIdle);
             mIdleState = CharState_SpecialIdle;
             auto priority = mAnimQueue.front().mScripted ? Priority_Scripted : Priority_Default;
-            mAnimation->setPlayScriptedOnly(mAnimQueue.front().mScripted);
+            setPlayScriptedOnly(mAnimQueue.front().mScripted);
             if (mAnimQueue.front().mScripted)
-                mAnimation->play(mAnimQueue.front().mGroup, priority, MWRender::BlendMask_All, false,
+                mAnimation->play(mAnimQueue.front().mGroup, priority, MWAnim::BlendMask_All, false,
                     mAnimQueue.front().mSpeed, (loopStart ? "loop start" : mAnimQueue.front().mStartKey),
                     mAnimQueue.front().mStopKey, mAnimQueue.front().mTime, mAnimQueue.front().mLoopCount,
                     mAnimQueue.front().mLooping);
             else
-                playBlendedAnimation(mAnimQueue.front().mGroup, priority, MWRender::BlendMask_All, false,
+                playBlendedAnimation(mAnimQueue.front().mGroup, priority, MWAnim::BlendMask_All, false,
                     mAnimQueue.front().mSpeed, (loopStart ? "loop start" : mAnimQueue.front().mStartKey),
                     mAnimQueue.front().mStopKey, mAnimQueue.front().mTime, mAnimQueue.front().mLoopCount,
                     mAnimQueue.front().mLooping);
         }
     }
 
-    void CharacterController::update(float duration)
+    void CharacterController::setPlayScriptedOnly(bool playScriptedOnly) const
+    {
+        // MWAnim::Play then runs only the states that carry this priority, as OpenMW 0.51 does for scripted ones.
+        mAnimation->persistentPriority = playScriptedOnly ? static_cast<int>(Priority_Scripted) : -1;
+    }
+
+    void CharacterController::update(float dt)
+    {
+        preAnimation(dt);
+        runAnimation(dt);
+        postAnimation(dt);
+    }
+
+    void CharacterController::preAnimation(float duration)
     {
         if (!mAnimation)
             return;
         MWBase::World* world = MWBase::Environment::get().getWorld();
         MWBase::SoundManager* sndMgr = MWBase::Environment::get().getSoundManager();
         const MWWorld::Class& cls = mPtr.getClass();
-        osg::Vec3f movement(0.f, 0.f, 0.f);
-        float speed = 0.f;
+        movement = {};
+        speed = 0.f;
+        inertialActive = false;
+        smoothedSpeed = 0.f;
+        mExpectedRootSpeed = 0.f;
+        mTraceLocomotionPhase = 0;
+        mIntentWantsToMove = false;
+        mIntentSpeedMps = 0.f;
+        mIntentMeasuredMps = -1.f;
+        mIntentStanceChanged = false;
 
         updateMagicEffects();
+        MWAnim::updateEffects(*mObject->node(), duration);
 
         bool isPlayer = mPtr == MWMechanics::getPlayer();
         bool isFirstPersonPlayer = isPlayer && MWBase::Environment::get().getWorld()->isFirstPerson();
         bool godmode = isPlayer && MWBase::Environment::get().getWorld()->getGodModeState();
 
-        float scale = mPtr.getCellRef().getScale();
+        scale = mPtr.getCellRef().getScale();
 
         if (!Settings::game().mNormaliseRaceSpeed && cls.isNpc())
         {
@@ -1989,7 +2244,7 @@ namespace MWMechanics
 
         if (cls.isActor() && cls.getCreatureStats(mPtr).wasTeleported())
         {
-            mSmoothedSpeed = osg::Vec2f();
+            mSmoothedSpeed = vsg::vec2();
             cls.getCreatureStats(mPtr).setTeleported(false);
         }
 
@@ -2008,10 +2263,38 @@ namespace MWMechanics
             CreatureStats& stats = cls.getCreatureStats(mPtr);
             Movement& movementSettings = cls.getMovementSettings(mPtr);
 
+            const std::string& inertialSetting = Settings::values().mGame.mInertialLocomotion.get();
+            const bool useInertial = (inertialSetting != "off" && !inertialSetting.empty())
+                && (isPlayer || Settings::values().mGame.mInertialLocomotionNpcs.get());
+            MWPhysics::Actor* physActor = nullptr;
+            if (useInertial && world->getPhysicsSystem())
+                physActor = world->getPhysicsSystem()->getActor(mPtr);
+
+            const bool enableAuthored = Settings::values().mGame.mEnableAuthoredTransitions.get();
+            inertialActive = useInertial && physActor && onground && !inwater && !flying;
+            smoothedSpeed = inertialActive ? physActor->getLocomotionState().getSmoothedSpeed() : 0.0f;
+            if (inertialActive && enableAuthored && isPlayer)
+                reportAuthoredTransitionClips(*mAnimation);
+            const InertialMotion::LocomotionPhase locPhase
+                = inertialActive ? physActor->getLocomotionState().getPhase() : InertialMotion::LocomotionPhase::Idle;
+            mTraceLocomotionPhase = static_cast<int>(locPhase);
+
             // Force Jump Logic
 
             bool isMoving
                 = (std::abs(movementSettings.mPosition[0]) > .5 || std::abs(movementSettings.mPosition[1]) > .5);
+            if (mIntentTracker != nullptr)
+            {
+                // Task 0067, stage 1: the intent's inputs, read here because the movement settings are cleared
+                // before the animation thread runs.
+                mIntentWantsToMove = isMoving;
+                if (inertialActive)
+                    mIntentMeasuredMps = smoothedSpeed / Misc::gameConventions().mUnitsPerMeter;
+                mIntentStanceChanged = mIntentStanceKnown && (sneak != mIntentLastSneak || isrunning != mIntentLastRun);
+                mIntentLastSneak = sneak;
+                mIntentLastRun = isrunning;
+                mIntentStanceKnown = true;
+            }
             if (!inwater && !flying)
             {
                 // Force Jump
@@ -2022,20 +2305,20 @@ namespace MWMechanics
                     movementSettings.mPosition[2] = onground ? 1.f : 0.f;
             }
 
-            osg::Vec3f rot = cls.getRotationVector(mPtr);
-            osg::Vec3f vec(movementSettings.asVec3());
-            movementSettings.mSpeedFactor = std::min(vec.length(), 1.f);
-            vec.normalize();
+            vsg::vec3 rot = cls.getRotationVector(mPtr);
+            vsg::vec3 vec(movementSettings.asVec3());
+            movementSettings.mSpeedFactor = std::min(vsg::length(vec), 1.f);
+            Misc::VsgMath::normalizeInPlace(vec);
 
             const bool smoothMovement = Settings::game().mSmoothMovement;
             if (smoothMovement)
             {
                 float angle = mPtr.getRefData().getPosition().rot[2];
-                osg::Vec2f targetSpeed
-                    = Misc::rotateVec2f(osg::Vec2f(vec.x(), vec.y()), -angle) * movementSettings.mSpeedFactor;
-                osg::Vec2f delta = targetSpeed - mSmoothedSpeed;
-                float speedDelta = movementSettings.mSpeedFactor - mSmoothedSpeed.length();
-                float deltaLen = delta.length();
+                vsg::vec2 targetSpeed
+                    = Misc::rotateVec2f(vsg::vec2(vec.x, vec.y), -angle) * movementSettings.mSpeedFactor;
+                vsg::vec2 delta = targetSpeed - mSmoothedSpeed;
+                float speedDelta = movementSettings.mSpeedFactor - vsg::length(mSmoothedSpeed);
+                float deltaLen = vsg::length(delta);
 
                 float maxDelta;
                 if (isFirstPersonPlayer)
@@ -2054,79 +2337,80 @@ namespace MWMechanics
                     delta *= maxDelta / deltaLen;
                 mSmoothedSpeed += delta;
 
-                osg::Vec2f newSpeed = Misc::rotateVec2f(mSmoothedSpeed, angle);
-                movementSettings.mSpeedFactor = newSpeed.normalize();
-                vec.x() = newSpeed.x();
-                vec.y() = newSpeed.y();
+                vsg::vec2 newSpeed = Misc::rotateVec2f(mSmoothedSpeed, angle);
+                movementSettings.mSpeedFactor = Misc::VsgMath::normalizeInPlace(newSpeed);
+                vec.x = newSpeed.x;
+                vec.y = newSpeed.y;
 
                 const float eps = 0.001f;
                 if (movementSettings.mSpeedFactor < eps)
                 {
                     movementSettings.mSpeedFactor = 0;
-                    vec.x() = 0;
-                    vec.y() = 1;
+                    vec.x = 0;
+                    vec.y = 1;
                 }
-                else if ((vec.y() < 0) != mIsMovingBackward)
+                else if ((vec.y < 0) != mIsMovingBackward)
                 {
-                    if (targetSpeed.length() < eps || (movementSettings.mPosition[1] < 0) == mIsMovingBackward)
-                        vec.y() = mIsMovingBackward ? -eps : eps;
+                    if (vsg::length(targetSpeed) < eps || (movementSettings.mPosition[1] < 0) == mIsMovingBackward)
+                        vec.y = mIsMovingBackward ? -eps : eps;
                 }
-                vec.normalize();
+                Misc::VsgMath::normalizeInPlace(vec);
             }
 
-            float effectiveRotation = rot.z();
+            float effectiveRotation = rot.z;
             bool canMove = cls.getMaxSpeed(mPtr) > 0;
             const bool turnToMovementDirection = Settings::game().mTurnToMovementDirection;
             const bool isBiped = mPtr.getClass().isBipedal(mPtr);
             if (!isBiped || !turnToMovementDirection || isFirstPersonPlayer)
             {
-                movementSettings.mIsStrafing = std::abs(vec.x()) > std::abs(vec.y()) * 2;
+                movementSettings.mIsStrafing = std::abs(vec.x) > std::abs(vec.y) * 2;
                 stats.setSideMovementAngle(0);
             }
             else if (canMove)
             {
-                float targetMovementAngle
-                    = vec.y() >= 0 ? std::atan2(-vec.x(), vec.y()) : std::atan2(vec.x(), -vec.y());
+                float targetMovementAngle = vec.y >= 0 ? std::atan2(-vec.x, vec.y) : std::atan2(vec.x, -vec.y);
                 movementSettings.mIsStrafing = (stats.getDrawState() != MWMechanics::DrawState::Nothing || inwater)
-                    && std::abs(targetMovementAngle) > osg::DegreesToRadians(60.0f);
+                    && std::abs(targetMovementAngle) > Misc::VsgMath::inDegrees(60.0f);
                 if (movementSettings.mIsStrafing)
                     targetMovementAngle = 0;
                 float delta = targetMovementAngle - stats.getSideMovementAngle();
                 float cosDelta = cosf(delta);
 
-                if ((vec.y() < 0) == mIsMovingBackward)
+                if ((vec.y < 0) == mIsMovingBackward)
                     movementSettings.mSpeedFactor
                         *= std::min(std::max(cosDelta, 0.f) + 0.3f, 1.f); // slow down when turn
-                if (std::abs(delta) < osg::DegreesToRadians(20.0f))
-                    mIsMovingBackward = vec.y() < 0;
+                if (std::abs(delta) < Misc::VsgMath::inDegrees(20.0f))
+                    mIsMovingBackward = vec.y < 0;
 
-                float maxDelta = osg::PIf * duration * (2.5f - cosDelta);
+                float maxDelta = Misc::VsgMath::PIf * duration * (2.5f - cosDelta);
                 delta = std::clamp(delta, -maxDelta, maxDelta);
                 stats.setSideMovementAngle(stats.getSideMovementAngle() + delta);
                 effectiveRotation += delta;
             }
 
-            mAnimation->setLegsYawRadians(stats.getSideMovementAngle());
+            mActor->legsYawRadians = stats.getSideMovementAngle();
             if (stats.getDrawState() == MWMechanics::DrawState::Nothing || inwater)
-                mAnimation->setUpperBodyYawRadians(stats.getSideMovementAngle() / 2);
+                mActor->upperBodyYawRadians = stats.getSideMovementAngle() / 2;
             else
-                mAnimation->setUpperBodyYawRadians(stats.getSideMovementAngle() / 4);
+                mActor->upperBodyYawRadians = stats.getSideMovementAngle() / 4;
             if (smoothMovement && !isPlayer && !inwater)
-                mAnimation->setUpperBodyYawRadians(mAnimation->getUpperBodyYawRadians() + mAnimation->getHeadYaw() / 2);
+                mActor->upperBodyYawRadians += mActor->headYawRadians / 2;
 
             speed = cls.getCurrentSpeed(mPtr);
-            vec.x() *= speed;
-            vec.y() *= speed;
+            if (mIntentTracker != nullptr)
+                mIntentSpeedMps = speed / Misc::gameConventions().mUnitsPerMeter;
+            vec.x *= speed;
+            vec.y *= speed;
 
             if (isKnockedOut() || isKnockedDown() || isRecovery() || isScriptedAnimPlaying())
-                vec = osg::Vec3f();
+                vec = vsg::vec3();
 
             CharacterState movestate = CharState_None;
             CharacterState idlestate = CharState_None;
             JumpingState jumpstate = JumpState_None;
 
             const MWWorld::Store<ESM::GameSetting>& gmst = world->getStore().get<ESM::GameSetting>();
-            if (vec.x() != 0.f || vec.y() != 0.f)
+            if (vec.x != 0.f || vec.y != 0.f)
             {
                 // advance athletics
                 if (isPlayer)
@@ -2195,7 +2479,7 @@ namespace MWMechanics
             const float jumpHeight = cls.getJump(mPtr);
             if (jumpHeight <= 0.f || sneak || inwater || flying || !solid)
             {
-                vec.z() = 0.f;
+                vec.z = 0.f;
                 // Following code might assign some vertical movement regardless, need to reset this manually
                 // This is used for jumping detection
                 movementSettings.mPosition[2] = 0;
@@ -2214,21 +2498,21 @@ namespace MWMechanics
                     float factor = fJumpMoveBase
                         + fJumpMoveMult * mPtr.getClass().getSkill(mPtr, ESM::Skill::Acrobatics) / 100.f;
                     factor = std::min(1.f, factor);
-                    vec.x() *= factor;
-                    vec.y() *= factor;
-                    vec.z() = 0.0f;
+                    vec.x *= factor;
+                    vec.y *= factor;
+                    vec.z = 0.0f;
                 }
                 // Started a jump.
-                else if (mJumpState != JumpState_InAir && vec.z() > 0.f)
+                else if (mJumpState != JumpState_InAir && vec.z > 0.f)
                 {
                     mInJump = true;
-                    if (vec.x() == 0 && vec.y() == 0)
-                        vec.z() = jumpHeight;
+                    if (vec.x == 0 && vec.y == 0)
+                        vec.z = jumpHeight;
                     else
                     {
-                        osg::Vec3f lat(vec.x(), vec.y(), 0.0f);
-                        lat.normalize();
-                        vec = osg::Vec3f(lat.x(), lat.y(), 1.0f) * jumpHeight * 0.707f;
+                        vsg::vec3 lat(vec.x, vec.y, 0.0f);
+                        Misc::VsgMath::normalizeInPlace(lat);
+                        vec = vsg::vec3(lat.x, lat.y, 1.0f) * jumpHeight * 0.707f;
                     }
                 }
             }
@@ -2275,7 +2559,7 @@ namespace MWMechanics
                     if (mPtr.getClass().isNpc())
                     {
                         std::string_view sound;
-                        osg::Vec3f pos(mPtr.getRefData().getPosition().asVec3());
+                        vsg::vec3 pos(mPtr.getRefData().getPosition().asVec3());
                         if (world->isUnderwater(mPtr.getCell(), pos) || world->isWalkingOnWater(mPtr))
                             sound = "DefaultLandWater";
                         else if (onground)
@@ -2290,40 +2574,160 @@ namespace MWMechanics
                 if (mAnimation->isPlaying(mCurrentJump))
                     jumpstate = JumpState_Landing;
 
-                vec.z() = 0.0f;
+                vec.z = 0.0f;
 
-                if (movementSettings.mIsStrafing)
+                // Check if an authored transition is actively playing
+                if (inertialActive && isTransitionMovementState(mMovementState)
+                    && mAnimation->isPlaying(mCurrentMovement))
                 {
-                    if (vec.x() > 0.0f)
-                        movestate = (inwater ? (isrunning ? CharState_SwimRunRight : CharState_SwimWalkRight)
-                                             : (sneak ? CharState_SneakRight
-                                                      : (isrunning ? CharState_RunRight : CharState_WalkRight)));
-                    else if (vec.x() < 0.0f)
-                        movestate = (inwater
-                                ? (isrunning ? CharState_SwimRunLeft : CharState_SwimWalkLeft)
-                                : (sneak ? CharState_SneakLeft : (isrunning ? CharState_RunLeft : CharState_WalkLeft)));
-                }
-                else if (vec.length2() > 0.0f)
-                {
-                    if (vec.y() >= 0.0f)
-                        movestate = (inwater ? (isrunning ? CharState_SwimRunForward : CharState_SwimWalkForward)
-                                             : (sneak ? CharState_SneakForward
-                                                      : (isrunning ? CharState_RunForward : CharState_WalkForward)));
-                    else
-                        movestate = (inwater
-                                ? (isrunning ? CharState_SwimRunBack : CharState_SwimWalkBack)
-                                : (sneak ? CharState_SneakBack : (isrunning ? CharState_RunBack : CharState_WalkBack)));
-                }
-                else
-                {
-                    // It seems only bipedal actors use turning animations.
-                    // Also do not use turning animations in the first-person view and when sneaking.
-                    if (!sneak && !isFirstPersonPlayer && isBiped)
+                    if (mMovementState == CharState_RunStop || mMovementState == CharState_WalkStop)
                     {
-                        if (effectiveRotation > 0.f)
-                            movestate = inwater ? CharState_SwimTurnRight : CharState_TurnRight;
-                        else if (effectiveRotation < 0.f)
-                            movestate = inwater ? CharState_SwimTurnLeft : CharState_TurnLeft;
+                        if (vsg::length2(vec) > 0.0f)
+                            movestate = CharState_None; // interrupt stop to move
+                        else if (smoothedSpeed <= 5.0f)
+                            movestate = CharState_None; // fully stopped
+                        else
+                            movestate = mMovementState; // continue playing stop
+                    }
+                    else if (mMovementState == CharState_RunStart || mMovementState == CharState_WalkStart)
+                    {
+                        if (vsg::length2(vec) == 0.0f)
+                            movestate = CharState_None; // input released during startup
+                        else
+                            movestate = mMovementState; // continue playing start
+                    }
+                    else if (mMovementState == CharState_RunSkid)
+                    {
+                        movestate = mMovementState; // continue playing skid
+                    }
+                    else if (mMovementState == CharState_TurnLeft90 || mMovementState == CharState_TurnRight90)
+                    {
+                        if (vsg::length2(vec) > 0.0f)
+                            movestate = CharState_None; // interrupt turn for movement
+                        else
+                            movestate = mMovementState; // continue playing 90-degree turn
+                    }
+                }
+
+                if (movestate == CharState_None)
+                {
+                    bool effectiveIsRunning = isrunning;
+                    if (inertialActive && isrunning && !inwater && !sneak && solid)
+                    {
+                        const float walkSpeed = cls.getWalkSpeed(mPtr);
+                        if (walkSpeed > 10.0f)
+                        {
+                            if (isRunning())
+                            {
+                                // In a run state: drop down to walk if speed falls below walk threshold with hysteresis
+                                if (smoothedSpeed < walkSpeed * 0.75f)
+                                    effectiveIsRunning = false;
+                            }
+                            else
+                            {
+                                // In walk, idle, or transition state: only enter run once speed reaches walk threshold
+                                if (smoothedSpeed < walkSpeed * 0.90f)
+                                    effectiveIsRunning = false;
+                            }
+                        }
+                    }
+
+                    if (movementSettings.mIsStrafing)
+                    {
+                        if (vec.x > 0.0f)
+                            movestate
+                                = (inwater ? (isrunning ? CharState_SwimRunRight : CharState_SwimWalkRight)
+                                           : (sneak ? CharState_SneakRight
+                                                    : (effectiveIsRunning ? CharState_RunRight : CharState_WalkRight)));
+                        else if (vec.x < 0.0f)
+                            movestate
+                                = (inwater ? (isrunning ? CharState_SwimRunLeft : CharState_SwimWalkLeft)
+                                           : (sneak ? CharState_SneakLeft
+                                                    : (effectiveIsRunning ? CharState_RunLeft : CharState_WalkLeft)));
+                    }
+                    else if (vsg::length2(vec) > 0.0f)
+                    {
+                        if (inertialActive && enableAuthored && locPhase == InertialMotion::LocomotionPhase::Skidding
+                            && mAnimation->hasAnimation("runskid"))
+                        {
+                            movestate = CharState_RunSkid;
+                        }
+                        else
+                        {
+                            // The start clip is chosen on the first frame of input, before the physics step that
+                            // first moves the actor: the locomotion phase is still Idle then (task 0108).
+                            const bool standing = mMovementState == CharState_None || isTurning();
+                            const char* const startGroup = effectiveIsRunning ? "runstart" : "walkstart";
+                            // hasAnimation walks the animation sources: ask only when the rest of the rule holds
+                            // (it does not for any actor with inertial locomotion off).
+                            const bool clipExists = inertialActive && enableAuthored && standing
+                                && smoothedSpeed < InertialMotion::sAuthoredStartMaxSpeed
+                                && mAnimation->hasAnimation(startGroup);
+                            if (InertialMotion::shouldPlayAuthoredStart(
+                                    inertialActive, enableAuthored, clipExists, true, standing, smoothedSpeed))
+                                movestate = effectiveIsRunning ? CharState_RunStart : CharState_WalkStart;
+                        }
+
+                        if (movestate == CharState_None)
+                        {
+                            if (vec.y >= 0.0f)
+                                movestate = (inwater
+                                        ? (isrunning ? CharState_SwimRunForward : CharState_SwimWalkForward)
+                                        : (sneak
+                                                ? CharState_SneakForward
+                                                : (effectiveIsRunning ? CharState_RunForward : CharState_WalkForward)));
+                            else
+                                movestate = (inwater
+                                        ? (isrunning ? CharState_SwimRunBack : CharState_SwimWalkBack)
+                                        : (sneak ? CharState_SneakBack
+                                                 : (effectiveIsRunning ? CharState_RunBack : CharState_WalkBack)));
+                        }
+                    }
+                    else
+                    {
+                        // Movement input is 0 (vsg::length2(vec) == 0.0f)
+                        if (inertialActive && smoothedSpeed > 5.0f)
+                        {
+                            // Decelerating with physical inertia
+                            if (enableAuthored && effectiveIsRunning && mAnimation->hasAnimation("runstop"))
+                                movestate = CharState_RunStop;
+                            else if (enableAuthored && !effectiveIsRunning && mAnimation->hasAnimation("walkstop"))
+                                movestate = CharState_WalkStop;
+                            else
+                            {
+                                // Procedural fallback: maintain previous walk/run cycle while slowing
+                                if (mMovementState != CharState_None && !isTransitionMovementState(mMovementState))
+                                {
+                                    if (!effectiveIsRunning && isRunning())
+                                        movestate = runStateToWalkState(mMovementState);
+                                    else
+                                        movestate = mMovementState;
+                                }
+                                else
+                                    movestate = effectiveIsRunning ? CharState_RunForward : CharState_WalkForward;
+                            }
+                        }
+                        else
+                        {
+                            // Stationary Turning
+                            if (!sneak && !isFirstPersonPlayer && isBiped)
+                            {
+                                if (effectiveRotation > 0.f)
+                                {
+                                    if (inertialActive && enableAuthored && mAnimation->hasAnimation("turnright90"))
+                                        movestate = CharState_TurnRight90;
+                                    else
+                                        movestate = inwater ? CharState_SwimTurnRight : CharState_TurnRight;
+                                }
+                                else if (effectiveRotation < 0.f)
+                                {
+                                    if (inertialActive && enableAuthored && mAnimation->hasAnimation("turnleft90"))
+                                        movestate = CharState_TurnLeft90;
+                                    else
+                                        movestate = inwater ? CharState_SwimTurnLeft : CharState_TurnLeft;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2332,20 +2736,20 @@ namespace MWMechanics
                 && (movestate == CharState_SwimRunForward || movestate == CharState_SwimWalkForward
                     || movestate == CharState_SwimRunBack || movestate == CharState_SwimWalkBack))
             {
-                float swimmingPitch = mAnimation->getBodyPitchRadians();
+                float swimmingPitch = mActor->bodyPitchRadians;
                 float targetSwimmingPitch = -mPtr.getRefData().getPosition().rot[0];
                 float maxSwimPitchDelta = 3.0f * duration;
                 swimmingPitch += std::clamp(targetSwimmingPitch - swimmingPitch, -maxSwimPitchDelta, maxSwimPitchDelta);
-                mAnimation->setBodyPitchRadians(swimmingPitch);
+                mActor->bodyPitchRadians = swimmingPitch;
             }
             else
-                mAnimation->setBodyPitchRadians(0);
+                mActor->bodyPitchRadians = 0;
 
             if (inwater && isPlayer && !isFirstPersonPlayer && Settings::game().mSwimUpwardCorrection)
             {
                 const float swimUpwardCoef = Settings::game().mSwimUpwardCoef;
-                vec.z() = std::abs(vec.y()) * swimUpwardCoef;
-                vec.y() *= std::sqrt(1.0f - swimUpwardCoef * swimUpwardCoef);
+                vec.z = std::abs(vec.y) * swimUpwardCoef;
+                vec.y *= std::sqrt(1.0f - swimUpwardCoef * swimUpwardCoef);
             }
 
             if (isBiped)
@@ -2354,7 +2758,8 @@ namespace MWMechanics
                     mTurnAnimationThreshold -= duration;
 
                 if (movestate == CharState_TurnRight || movestate == CharState_TurnLeft
-                    || movestate == CharState_SwimTurnRight || movestate == CharState_SwimTurnLeft)
+                    || movestate == CharState_SwimTurnRight || movestate == CharState_SwimTurnLeft
+                    || movestate == CharState_TurnLeft90 || movestate == CharState_TurnRight90)
                 {
                     mTurnAnimationThreshold = 0.05f;
                 }
@@ -2387,19 +2792,29 @@ namespace MWMechanics
                 updateIdleStormState(inwater);
             }
 
-            if (isTurning())
+            if (isTurning() && !isTransitionMovementState(mMovementState))
             {
                 if (duration > 0)
                 {
-                    float turnSpeed = std::min(1.5f, std::abs(rot.z()) / duration / static_cast<float>(osg::PI));
+                    float turnSpeed
+                        = std::min(1.5f, std::abs(rot.z) / duration / static_cast<float>(Misc::VsgMath::PI));
                     mAnimation->adjustSpeedMult(mCurrentMovement, turnSpeed);
                 }
             }
-            else if (mMovementState != CharState_None && mAdjustMovementAnimSpeed)
+            else if (mMovementState != CharState_None && mAdjustMovementAnimSpeed
+                && !isTransitionMovementState(mMovementState))
             {
                 // Vanilla caps the played animation speed.
                 const float maxSpeedMult = 10.f;
-                const float speedMult = speed / mMovementAnimSpeed;
+                float currentSpeed = speed;
+                if (inertialActive)
+                {
+                    // Layer 3.B: Dynamic Playback Scaling
+                    currentSpeed = InertialMotion::animationGroundSpeed(smoothedSpeed, speed, vsg::length2(vec) > 0.0f);
+                }
+                // The style layer's cadence (1 without it), set by runPoseDriver (task 0053).
+                const float speedMult = currentSpeed / mMovementAnimSpeed * mStyleCadence;
+                mExpectedRootSpeed = currentSpeed * mStyleCadence;
                 mAnimation->adjustSpeedMult(mCurrentMovement, std::min(maxSpeedMult, speedMult));
                 // Make sure the actual speed is the "expected" speed even though the animation is slower
                 if (isMovementAnimationControlled())
@@ -2410,14 +2825,14 @@ namespace MWMechanics
             {
                 if (!isKnockedDown() && !isKnockedOut())
                 {
-                    if (rot != osg::Vec3f())
+                    if (rot != vsg::vec3())
                         world->rotateObject(mPtr, rot, true);
                 }
                 else // avoid z-rotating for knockdown
                 {
-                    if (rot.x() != 0 && rot.y() != 0)
+                    if (rot.x != 0 && rot.y != 0)
                     {
-                        rot.z() = 0.0f;
+                        rot.z = 0.0f;
                         world->rotateObject(mPtr, rot, true);
                     }
                 }
@@ -2431,7 +2846,7 @@ namespace MWMechanics
             // Can't reset jump state (mPosition[2]) here in full; we don't know for sure whether the PhysicsSystem will
             // actually handle it in this frame due to the fixed minimum timestep used for the physics update. It will
             // be reset in PhysicsSystem::move once the jump is handled.
-            if (movement.z() == 0.f)
+            if (movement.z == 0.f)
                 movementSettings.mPosition[2] = 0;
         }
         else if (cls.getCreatureStats(mPtr).isDead())
@@ -2445,17 +2860,595 @@ namespace MWMechanics
                     playDeath(1.f, mDeathState);
             }
         }
+    }
 
-        osg::Vec3f movementFromAnimation
-            = mAnimation->runAnimation(mSkipAnim && !isScriptedAnimPlaying() ? 0.f : duration);
+    void CharacterController::runAnimation(float duration)
+    {
+        // May run on an update thread: only advance this actor's animation here.
+        if (!mAnimation)
+        {
+            moved = {};
+            return;
+        }
+        const float animationDuration = mSkipAnim && !isScriptedAnimPlaying() ? 0.f : duration;
+        moved = mAnimation->runAnimation(animationDuration);
+        if (mPoseDriver)
+            runPoseDriver(animationDuration);
+        if (Settings::game().mCreativeMotionAnimationDebug && (mPoseDriver || mPtr.getClass().isActor()))
+            traceAnimation(animationDuration);
+    }
 
-        if (mPtr.getClass().isActor() && !isScriptedAnimPlaying())
+    void CharacterController::traceAnimation(float duration)
+    {
+        // Developer trace of "creativemotion animation debug": one line per actor per frame. May run on an update
+        // thread; the logger is thread safe and this reads only this actor's animation and members that update set.
+        constexpr std::size_t sTraceTextCapacity = 160;
+        static const std::vector<std::string_view> traceBones
+            = { "bip01 pelvis", "bip01 l thigh", "bip01 r thigh", "bip01 spine1", "bip01 l upperarm", "bip01 head" };
+        std::string line
+            = "CMTRACE ref=" + mPtr.getCellRef().getRefId().toDebugString() + " dt=" + std::to_string(duration);
+        for (std::size_t group = 0; group < MWRender::sNumBlendMasks; ++group)
+        {
+            const MWAnim::Play::ActiveState state = mAnimation->getActiveState(group);
+            line += " g" + std::to_string(group) + "=" + std::string(state.groupname);
+            if (mPoseDriver)
+            {
+                const auto status = mPoseDriver->getTransitionStatus(group);
+                line += "(prev=" + std::string(status.mPreviousGroup) + ",trans="
+                    + (status.mActive ? std::to_string(status.mElapsed) + "/" + std::to_string(status.mDuration)
+                                      : std::string("none"))
+                    + ")";
+            }
+        }
+        const auto& position = mPtr.getRefData().getPosition();
+        char positionText[sTraceTextCapacity];
+        std::snprintf(positionText, sizeof(positionText), " pos=(%.3f %.3f %.3f) moved=(%.3f %.3f %.3f)",
+            position.pos[0], position.pos[1], position.pos[2], moved.x, moved.y, moved.z);
+        line += positionText;
+        // The locomotion values were read on the main thread in update; this may run on an animation thread.
+        float animationSpeed = 0.f;
+        mAnimation->getInfo(mCurrentMovement, nullptr, &animationSpeed);
+        char locomotionText[sTraceTextCapacity];
+        std::snprintf(locomotionText, sizeof(locomotionText), " loco=(speed %.1f phase %d) animspeed=%.3f",
+            smoothedSpeed, mTraceLocomotionPhase, animationSpeed);
+        line += locomotionText;
+        line += std::string(" driver=") + (mPoseDriver ? (mPoseDriverApplies ? "applies" : "compare") : "off");
+        if (mIntentTracker != nullptr && mTraceIntent.mValid)
+        {
+            char intentText[sTraceTextCapacity];
+            std::snprintf(intentText, sizeof(intentText), " intent=(wants %d start %d stop %d stance %d turn %.3f)",
+                mTraceIntent.mWants ? 1 : 0, mTraceIntent.mStarting ? 1 : 0, mTraceIntent.mStopping ? 1 : 0,
+                mTraceIntent.mStance ? 1 : 0, mTraceIntent.mTurnRate);
+            line += intentText;
+        }
+        if (mPoseDriver)
+        {
+            const auto style = mPoseDriver->getStyleStatus();
+            if (style.mProfile != nullptr)
+            {
+                char styleText[sTraceTextCapacity];
+                std::snprintf(styleText, sizeof(styleText),
+                    " style=%s(%s) w=(move %.2f idle %.2f posture %.2f) cadence=%.2f",
+                    style.mProfile != nullptr ? style.mProfile->name.c_str() : "none", style.mEnabled ? "on" : "off",
+                    style.mWeights.mMoving, style.mWeights.mIdle, style.mWeights.mPosture, style.mCadence);
+                line += styleText;
+            }
+        }
+        // The ankles in world space and the actor's yaw (task 0108): foot slip is measured from these.
+        // Built per call: the animation object (and with it the bones) is replaced when the player's view changes.
+        const MWRender::BonePose tracePose(mAnimation->bones, mObject->transform());
+        for (const char* const footName : { "bip01 l foot", "bip01 r foot" })
+        {
+            const MWRender::BonePose::Bone foot = tracePose.find(footName);
+            if (!foot)
+                continue;
+            const vsg::vec3 world(Misc::VsgMath::getTrans(tracePose.getWorld(foot)));
+            char footText[sTraceTextCapacity];
+            std::snprintf(footText, sizeof(footText), " CMFEET_%c=(%.3f %.3f %.3f)", footName[6] == 'l' ? 'L' : 'R',
+                world.x, world.y, world.z);
+            line += footText;
+        }
+        {
+            char yawText[sTraceTextCapacity];
+            std::snprintf(yawText, sizeof(yawText), " yaw=%.4f", position.rot[2]);
+            line += yawText;
+        }
+        line += MWRender::describeBoneRotations(mAnimation->bones, traceBones);
+        if (mPoseDriver && mPoseDriverApplies)
+            line += mPoseDriver->describeTargetRotations(traceBones);
+        Log(Debug::Info) << line;
+    }
+
+    namespace
+    {
+        // The CreativeMotion pieces that are on once [Game] creativemotion preset is combined with the individual
+        // settings (task 0067, stage 1): a setting the user names wins over the preset. An unknown preset name counts
+        // as "off" and is reported once.
+        MWRender::CreativeMotionFeatures creativeMotionFeatures()
+        {
+            static std::atomic<bool> reported{ false };
+            bool recognised = false;
+            const MWRender::CreativeMotionFeatures features
+                = MWRender::loadCreativeMotionFeaturesFromSettings(&recognised);
+            if (!recognised && !reported.exchange(true))
+                Log(Debug::Warning) << "[Game] creativemotion preset = '"
+                                    << Settings::game().mCreativeMotionPreset.get()
+                                    << "' is not known (off, natural): using off";
+            return features;
+        }
+
+        // The [CreativeMotion Transitions] category, read once for the session (a change needs a restart); each bad
+        // key or value is logged once, with the category, key and value.
+        const MWRender::TransitionTimes& transitionTimes()
+        {
+            static const MWRender::TransitionTimes times = [] {
+                std::vector<std::string> problems;
+                const MWRender::TransitionTimes loaded = MWRender::loadTransitionTimesFromSettings(&problems);
+                for (const std::string& problem : problems)
+                    Log(Debug::Warning) << problem;
+                return loaded;
+            }();
+            return times;
+        }
+    }
+
+    void CharacterController::createPoseControllers()
+    {
+        // New bones: a ragdoll driver would write the old ones (task 0106), so the ragdoll ends with it and the corpse
+        // is drawn by the death clip again. Live game only (a rebuild); the destructor leaves it to
+        // PhysicsSystem::remove.
+        if (mRagdollDriver)
+        {
+            mRagdollDriver.reset();
+            if (MWPhysics::PhysicsSystem* physics = MWBase::Environment::get().getWorld()->getPhysicsSystem())
+                physics->stopActorRagdoll(mPtr);
+        }
+        mIkController = std::make_unique<MWRender::ActorIkController>(mPtr, *mObject);
+
+        // Task 0106: the rest pose for a ragdoll's start pose. New bones are in their rest pose here, as for the
+        // CreativeMotion driver below. Only for a human NPC and only with the setting on.
+        mRagdollRest.reset();
+        if (Settings::physics().mCreativeMotionRagdolls && mNpc != nullptr)
+        {
+            auto rest = std::make_unique<MWRender::ActorRagdollRest>(mAnimation->bones);
+            if (rest->isValid())
+                mRagdollRest = std::move(rest);
+        }
+
+        if (mPoseDriver)
+            reportPoseComparison();
+        mPoseDriver.reset();
+        mPoseDriverApplies = false;
+        mStyleCadence = 1.f;
+        mStyleSpeedMps = 0.f;
+        mIntentTracker.reset();
+        mHasIntentPreviousYaw = false;
+        const MWRender::CreativeMotionFeatures features = creativeMotionFeatures();
+        if (features.mAnimation || Settings::game().mCreativeMotionAnimationCompare)
+        {
+            auto driver = std::make_unique<MWRender::CreativeMotionPoseDriver>(mAnimation->bones);
+            if (driver->isValid())
+            {
+                mPoseDriver = std::move(driver);
+                // The same axes as Play's, so the pose takes the same movement out of the root bone.
+                mPoseDriver->setAccumulation(mAnimation->accumulation());
+                mPoseDriverApplies = features.mAnimation;
+                mAnimation->updateBones = !mPoseDriverApplies;
+                mPoseDriver->setRecordTargets(Settings::game().mCreativeMotionAnimationDebug);
+                mPoseDriver->setTransitionRules(features.mTransitionRules);
+                if (features.mIntentTransitions)
+                {
+                    mPoseDriver->setIntentTransitions(true, transitionTimes());
+                    mIntentTracker = std::make_unique<MWRender::IntentTracker>();
+                }
+                configureStyle();
+            }
+        }
+    }
+
+    const opas::style::StyleProfile* CharacterController::resolveStyleProfile()
+    {
+        if (!creativeMotionFeatures().mStyleLayer)
+            return nullptr;
+        std::string name = mStyleChoice;
+        if (name.empty())
+        {
+            std::string raceId;
+            if (mPtr.getClass().isNpc())
+                raceId = mPtr.get<ESM::NPC>()->mBase->mRace.serializeText();
+            name = MWRender::selectStyleName(
+                MWRender::loadStyleRulesFromSettings(), mPtr.getCellRef().getRefId().serializeText(), raceId);
+        }
+        return styleLibrary().find(name);
+    }
+
+    void CharacterController::configureStyle()
+    {
+        mStyleCadence = 1.f;
+        if (!mPoseDriver)
+            return;
+        mPoseDriver->setStyleEnabled(false);
+        mPoseDriver->setStyle(nullptr, 0);
+        // The style only does anything when the pose driver poses the bones (not in compare-only mode).
+        const opas::style::StyleProfile* profile = mPoseDriverApplies ? resolveStyleProfile() : nullptr;
+        // The style's noise is seeded from the reference number: the same actor always moves the same way.
+        const ESM::RefNum refNum = mPtr.getCellRef().getRefNum();
+        const std::uint64_t seed = static_cast<std::uint64_t>(refNum.mIndex)
+            | (static_cast<std::uint64_t>(static_cast<std::uint32_t>(refNum.mContentFile)) << 32);
+        mPoseDriver->setStyle(profile, seed);
+        mPoseDriver->setStyleEnabled(profile != nullptr && !mStyleSwitchedOff);
+    }
+
+    MWRender::ActorState CharacterController::currentStyleState() const
+    {
+        MWRender::ActorState state;
+        state.mSpeedMps = mStyleSpeedMps;
+        state.mRunning = isRunning();
+        state.mSneaking = isSneaking();
+        state.mTurning = isTurning();
+        state.mWeaponDrawn = mPtr.getClass().getCreatureStats(mPtr).getDrawState() != DrawState::Nothing;
+        state.mHit = mHitState != CharState_None;
+        return state;
+    }
+
+    std::string CharacterController::styleCommand(std::string_view argument)
+    {
+        if (!mPoseDriver || !mPoseDriverApplies)
+            return "CreativeMotion animation is not running for this actor";
+        if (argument == "on" || argument == "off")
+            mStyleSwitchedOff = argument == "off";
+        else if (!argument.empty())
+        {
+            if (!creativeMotionFeatures().mStyleLayer)
+                return "The style layer is off: set [Game] creativemotion style layer = true";
+            if (styleLibrary().find(argument) == nullptr)
+                return "No style named " + std::string(argument) + " (see the log)";
+            mStyleChoice = std::string(argument);
+            mStyleSwitchedOff = false;
+        }
+        // The driver takes the change at its next run; what is described here is what it will then do.
+        mStyleDirty = true;
+        const opas::style::StyleProfile* profile = resolveStyleProfile();
+        if (profile == nullptr)
+            return creativeMotionFeatures().mStyleLayer ? "No style for this actor"
+                                                        : "The style layer is off ([Game] creativemotion style layer)";
+        return MWRender::describeStyle(*profile, !mStyleSwitchedOff, MWRender::styleWeights(currentStyleState()));
+    }
+
+    void CharacterController::reportPoseComparison() const
+    {
+        if (!mPoseDriver || mPoseDriverApplies)
+            return;
+        const std::string text = mPoseDriver->describeCompareExtremes();
+        if (!text.empty())
+            Log(Debug::Info) << "CMCOMPARE ref=\"" << mPtr.getCellRef().getRefId() << "\"" << text;
+    }
+
+    void CharacterController::runPoseDriver(float duration)
+    {
+        // Differences the comparison mode reports (as the OSG build): 5 mm and about 1.1 degrees.
+        constexpr float compareTranslationThreshold = 0.005f;
+        constexpr float compareRotationThreshold = 0.02f;
+
+        if (mStyleDirty.exchange(false))
+            configureStyle();
+
+        std::array<MWRender::CreativeMotionActiveSource, MWRender::sNumBlendMasks> active;
+        for (std::size_t group = 0; group < active.size(); ++group)
+        {
+            const MWAnim::Play::ActiveState state = mAnimation->getActiveState(group);
+            // The set's clip is shared by every actor that plays the source (task 0124, stage C2).
+            if (state.source != nullptr
+                && !(state.set != nullptr ? mPoseDriver->registerSource(*state.set)
+                                          : mPoseDriver->registerSource(*state.source)))
+            {
+                // Falls back to vsgopenmw's animation for this actor; its bones catch up on the next frame.
+                Log(Debug::Warning) << "CreativeMotion cannot play the animation of " << mPtr.getCellRef().getRefId()
+                                    << "; using the engine's animation for this actor";
+                reportPoseComparison();
+                mPoseDriver.reset();
+                mStyleCadence = 1.f;
+                mAnimation->updateBones = true;
+                return;
+            }
+            active[group] = { state.source, state.groupname, state.time, state.set };
+        }
+
+        // What the actor is doing, for the style layer. The speed is smoothed: root motion varies within a step.
+        MWRender::ActorState state;
+        float measuredSpeedMps = 0.f;
+        if (duration > 0.f)
+        {
+            // The animation's own movement shrinks with the style's cadence, so divide that out (or the cadence
+            // would feed back into the speed it is weighted by).
+            const float measured = std::sqrt(moved.x * moved.x + moved.y * moved.y) / duration
+                / Misc::gameConventions().mUnitsPerMeter / std::max(mStyleCadence.load(), 0.1f);
+            measuredSpeedMps = measured;
+            constexpr float speedSmoothingRate = 6.f;
+            const float smoothed = mStyleSpeedMps;
+            mStyleSpeedMps = smoothed + (measured - smoothed) * std::min(1.f, duration * speedSmoothingRate);
+        }
+        state = currentStyleState();
+        if (mIntentTracker != nullptr && duration > 0.f)
+        {
+            // The actor's intent (task 0067, stage 1): whether the movement keys (or the AI's request) are held, the
+            // speed of its current mode, how fast it turns and whether it switched sneak or run. The request and the
+            // speed were stored by preAnimation on the main thread (the movement settings are cleared before this
+            // runs); the measured speed is inertial locomotion's smoothed speed when it drives the actor.
+            const float yaw = mPtr.getRefData().getPosition().rot[2];
+            float yawDelta = 0.f;
+            if (mHasIntentPreviousYaw)
+                yawDelta = std::remainder(yaw - mIntentPreviousYaw, 2.f * std::numbers::pi_v<float>);
+            mIntentPreviousYaw = yaw;
+            mHasIntentPreviousYaw = true;
+
+            MWRender::IntentInput input;
+            input.mDt = duration;
+            input.mMeasuredSpeedMps = mIntentMeasuredMps >= 0.f ? mIntentMeasuredMps : measuredSpeedMps;
+            input.mWantsToMove = mIntentWantsToMove;
+            input.mIntendedSpeedMps = mIntentWantsToMove ? mIntentSpeedMps : 0.f;
+            input.mYawDeltaRad = yawDelta;
+            input.mStanceChanged = mIntentStanceChanged;
+            const MWRender::ActorIntent intent = mIntentTracker->update(input);
+            state.mTargetSpeedMps = intent.mTargetSpeedMps;
+            state.mAccelerationMps2 = intent.mAccelerationMps2;
+            state.mTurnRate = intent.mTurnRate;
+            state.mStarting = intent.mStarting;
+            state.mStopping = intent.mStopping;
+            state.mStanceChanging = intent.mStanceChanging;
+            mTraceIntent = TraceIntent{ true, input.mWantsToMove, intent.mStarting, intent.mStopping,
+                intent.mStanceChanging, intent.mTurnRate };
+        }
+        mPoseDriver->setActorState(state);
+        mStyleCadence = mPoseDriver->getStyleStatus().mCadence;
+
+        mPoseDriver->update(duration, active, Settings::game().mCreativeMotionAnimationTransition);
+        if (mPoseDriverApplies)
+        {
+            mPoseDriver->apply();
+            return;
+        }
+
+        float maxTransDiff = 0.f;
+        float maxRotDiff = 0.f;
+        std::string maxDiffBone;
+        if (mPoseDriver->compareWithCurrentPose(maxTransDiff, maxRotDiff, maxDiffBone)
+            && (maxTransDiff > compareTranslationThreshold || maxRotDiff > compareRotationThreshold))
+            Log(Debug::Verbose) << "CreativeMotion comparison diff on " << maxDiffBone << ": pos = " << maxTransDiff
+                                << "m, rot = " << maxRotDiff << " rad";
+    }
+
+    namespace
+    {
+        // Reads a dead NPC's ragdoll through the physics system (task 0106). Looks the system up on every call: the
+        // world may have been cleared since, and a stale handle then simply fails.
+        class PhysicsRagdollSource final : public MWRender::RagdollSource
+        {
+        public:
+            explicit PhysicsRagdollSource(MWPhysics::ActorRagdollHandle handle)
+                : mHandle(handle)
+            {
+            }
+
+            std::span<const std::string> boneNames() const override
+            {
+                const MWPhysics::PhysicsSystem* physics = physicsSystem();
+                return physics == nullptr ? std::span<const std::string>() : physics->actorRagdollBones();
+            }
+
+            bool read(std::span<MWPhysics::RagdollBoneState> out) const override
+            {
+                const MWPhysics::PhysicsSystem* physics = physicsSystem();
+                return physics != nullptr && physics->readActorRagdoll(mHandle, out);
+            }
+
+        private:
+            static const MWPhysics::PhysicsSystem* physicsSystem()
+            {
+                const MWBase::World* world = MWBase::Environment::get().getWorld();
+                return world == nullptr ? nullptr : world->getPhysicsSystem();
+            }
+
+            MWPhysics::ActorRagdollHandle mHandle;
+        };
+    }
+
+    void CharacterController::updateRagdoll(float duration)
+    {
+        if (!isDead())
+        {
+            mSawAlive = true;
+            // With the setting off mRagdollRest is never made: a living actor costs this one test.
+            if (mRagdollRest != nullptr)
+            {
+                const float* pos = mPtr.getRefData().getPosition().pos;
+                mVelocityTracker.update(pos[0], pos[1], pos[2], duration);
+            }
+            return;
+        }
+        if (mRagdollDriver)
+        {
+            if (!mRagdollDriver->apply())
+                mRagdollDriver.reset();
+            else
+                placeCorpseAtRagdollRest();
+            return;
+        }
+        // One try per controller; a corpse that was loaded dead lies in the clip's last pose and gets none.
+        if (mRagdollTried)
+            return;
+        RagdollTriggerInput input;
+        input.mSettingOn = Settings::physics().mCreativeMotionRagdolls;
+        input.mDead = true;
+        input.mSawAliveHere = mSawAlive;
+        input.mIsNpc = mNpc != nullptr;
+        input.mIsPlayer = mPlayer != nullptr || mPtr == getPlayer();
+        input.mHasBodyAndBones = mObject != nullptr && mAnimation != nullptr;
+        input.mScriptedAnimation = isScriptedAnimPlaying();
+        if (!input.mSawAliveHere || !input.mSettingOn)
+            mRagdollTried = true; // never alive here, or not wanted: not looked at again
+        if (!shouldStartActorRagdoll(input))
+            return;
+        mRagdollTried = true;
+
+        MWPhysics::PhysicsSystem* physics = MWBase::Environment::get().getWorld()->getPhysicsSystem();
+        if (physics == nullptr)
+            return;
+        MWPhysics::ActorRagdollHandle handle;
+        std::string message;
+        // In the pose the actor died in; without a rest pose (a rebuilt skeleton the rest could not be read from) the
+        // old standing start.
+        MWPhysics::ActorStartPose startPose;
+        const bool posed = mRagdollRest != nullptr
+            && MWRender::makeActorStartPose(mAnimation->bones, mObject->transform(), *mRagdollRest, startPose);
+        // Moving as it was moving (the physics inertia is zero for an actor walking on the ground).
+        double velocity[3];
+        mVelocityTracker.velocity(velocity);
+        clampSpeed(velocity, cMaxStartSpeedMetresPerSecond * Misc::gameConventions().mUnitsPerMeter);
+        if (!physics->startActorRagdoll(mPtr, handle, message, posed ? &startPose : nullptr, velocity))
+        {
+            Log(Debug::Verbose) << "No ragdoll for " << mPtr.getCellRef().getRefId() << ": " << message;
+            return;
+        }
+        auto driver = std::make_unique<MWRender::ActorRagdollDriver>(
+            mAnimation->bones, mObject->transform(), std::make_unique<PhysicsRagdollSource>(handle));
+        if (!driver->isValid())
+        {
+            Log(Debug::Verbose) << "No ragdoll for " << mPtr.getCellRef().getRefId() << ": " << driver->reason();
+            physics->stopActorRagdoll(mPtr);
+            return;
+        }
+        mRagdollDriver = std::move(driver);
+        mRagdollHandle = handle;
+        mCorpseRestDone = false;
+        mCorpseRestFrames = 0;
+        Log(Debug::Info) << "Actor ragdoll started for " << mPtr.getCellRef().getRefId() << " ("
+                         << physics->actorRagdollCount() << " in all)";
+    }
+
+    void CharacterController::placeCorpseAtRagdollRest()
+    {
+        // Task 0106, second slice (3): the actor (its capsule, its saved position, the bounds its model is culled
+        // with) stays where it died while the ragdoll falls, slides and settles. Once every body sleeps the actor is
+        // moved there, once, so that picking, looting and culling use the corpse's real place.
+        if (mCorpseRestDone || !mRagdollHandle.isValid())
+            return;
+        constexpr unsigned cCheckEveryFrames = 10; // reading 16 bodies each frame is needless
+        if (++mCorpseRestFrames % cCheckEveryFrames != 0)
+            return;
+        MWBase::World* world = MWBase::Environment::get().getWorld();
+        MWPhysics::PhysicsSystem* physics = world == nullptr ? nullptr : world->getPhysicsSystem();
+        if (physics == nullptr)
+            return;
+
+        CorpseRestInput input;
+        input.mAlreadyDone = false;
+        input.mSettled = physics->actorRagdollAtRest(mRagdollHandle, input.mPelvis);
+        if (!input.mSettled)
+            return;
+        const ESM::Position& position = mPtr.getRefData().getPosition();
+        for (int k = 0; k < 3; ++k)
+            input.mActor[k] = position.pos[k];
+        const float unitsPerMeter = Misc::gameConventions().mUnitsPerMeter;
+        input.mUnitsPerMeter = unitsPerMeter;
+        // A ray down from just above the pelvis finds what the corpse lies on.
+        float groundZ = 0.f;
+        const vsg::vec3 above(static_cast<float>(input.mPelvis[0]), static_cast<float>(input.mPelvis[1]),
+            static_cast<float>(input.mPelvis[2]) + unitsPerMeter * 0.25f);
+        input.mHasGround = physics->groundBelow(above, unitsPerMeter * 3.f, groundZ);
+        input.mGroundZ = groundZ;
+
+        const CorpseRestDecision decision = decideCorpseRest(input);
+        mCorpseRestDone = decision.mDone;
+        if (!decision.mMove)
+        {
+            Log(Debug::Info) << "Corpse of " << mPtr.getCellRef().getRefId()
+                             << " stays where it died (its ragdoll rests "
+                             << std::hypot(input.mPelvis[0] - input.mActor[0], input.mPelvis[1] - input.mActor[1])
+                             << " units away" << (input.mHasGround ? "" : ", no ground found below it") << ")";
+            return;
+        }
+
+        // Across a cell border the move would run the actor through the cell change; the ragdoll would end with it.
+        const MWWorld::CellStore* cell = mPtr.getCell();
+        if (cell != nullptr && cell->isExterior())
+        {
+            const ESM::ExteriorCellLocation location
+                = ESM::positionToExteriorCellLocation(static_cast<float>(decision.mPosition[0]),
+                    static_cast<float>(decision.mPosition[1]), cell->getCell()->getWorldSpace());
+            if (location.mX != cell->getCell()->getGridX() || location.mY != cell->getCell()->getGridY())
+            {
+                Log(Debug::Verbose) << "The corpse of " << mPtr.getCellRef().getRefId()
+                                    << " lies in another cell: left";
+                return;
+            }
+        }
+        Log(Debug::Info) << "Corpse of " << mPtr.getCellRef().getRefId() << " moved to where its ragdoll lies ("
+                         << decision.mPosition[0] << ", " << decision.mPosition[1] << ", " << decision.mPosition[2]
+                         << ")";
+        world->moveObject(mPtr,
+            vsg::vec3(static_cast<float>(decision.mPosition[0]), static_cast<float>(decision.mPosition[1]),
+                static_cast<float>(decision.mPosition[2])));
+    }
+
+    void CharacterController::updateStrideShape(float duration)
+    {
+        // Task 0108: with [Game] inertial stride sync the body follows the movement clip's own root speed within a
+        // step: the smoothed ground speed is constant, the clip's root speed varies by 10 to 20 percent over a step,
+        // and a foot that is planted in the clip slides by the difference. The shape is the frame's root speed over
+        // the mean at the animation speed in use (InertialMotion::strideShape); the solver multiplies the smoothed
+        // speed by it, so the mean stays the smoothed speed. Only while the intended velocity is the request (the
+        // same rule as the movement request below); one otherwise.
+        float shape = 1.f;
+        if (inertialActive && Settings::values().mGame.mInertialStrideSync.get() && duration > 0.f
+            && isMovementAnimationControlled()
+            && InertialMotion::chooseMovementRequestSource(inertialActive, mHitState != CharState_None,
+                   mMovementState != CharState_None, isTransitionMovementState(mMovementState))
+                == InertialMotion::MovementRequestSource::Intended)
+            shape = InertialMotion::strideShape(std::hypot(moved.x, moved.y) / duration, mExpectedRootSpeed);
+
+        if (shape == 1.f && !mStrideShapeSet)
+            return;
+        MWBase::World* world = MWBase::Environment::get().getWorld();
+        if (world == nullptr || world->getPhysicsSystem() == nullptr)
+            return;
+        MWPhysics::Actor* physicsActor = world->getPhysicsSystem()->getActor(mPtr);
+        if (physicsActor == nullptr)
+            return;
+        physicsActor->setStrideShape(shape);
+        mStrideShapeSet = shape != 1.f;
+    }
+
+    void CharacterController::postAnimation(float duration)
+    {
+        if (!mAnimation)
+            return;
+        handleTextKeys();
+        const MWWorld::Class& cls = mPtr.getClass();
+        MWBase::World* world = MWBase::Environment::get().getWorld();
+        const bool isPlayer = mPtr == world->getPlayerPtr();
+        const bool godmode = isPlayer && world->getGodModeState();
+
+        vsg::vec3 movementFromAnimation = moved;
+
+        if (cls.isActor())
+            updateStrideShape(duration);
+
+        if (cls.isActor() && !isScriptedAnimPlaying())
         {
             if (isMovementAnimationControlled())
             {
-                if (duration != 0.f && movementFromAnimation != osg::Vec3f())
+                // With inertial locomotion the request is the intended velocity, which the locomotion state then
+                // smooths; the animation's root motion would make the smoothed speed (and with it the animation
+                // speed) stall at its floor when a walk starts (docs/research/0022).
+                const bool intended
+                    = InertialMotion::chooseMovementRequestSource(inertialActive, mHitState != CharState_None,
+                          mMovementState != CharState_None, isTransitionMovementState(mMovementState))
+                    == InertialMotion::MovementRequestSource::Intended;
+                // When intended, movement already holds the intended velocity (set in update).
+                if (!intended && duration != 0.f && movementFromAnimation != vsg::vec3())
                 {
-                    movementFromAnimation /= duration;
+                    movementFromAnimation = Misc::VsgMath::divide(movementFromAnimation, duration);
 
                     // Ensure we're moving in the right general direction.
                     // In vanilla, all horizontal movement is taken from animations, even when moving diagonally (which
@@ -2465,24 +3458,33 @@ namespace MWMechanics
                     // Note that while a complete movement animation cycle will have a well defined direction, no
                     // individual frame will, and therefore we have to determine the direction based on the currently
                     // playing cycle instead.
-                    if (speed > 0.f)
+                    if (speed > 0.f && vsg::length2(movement) > 0.0f)
                     {
                         float animMovementAngle = getAnimationMovementDirection();
-                        float targetMovementAngle = std::atan2(-movement.x(), movement.y());
+                        float targetMovementAngle = std::atan2(-movement.x, movement.y);
                         float diff = targetMovementAngle - animMovementAngle;
-                        movementFromAnimation = osg::Quat(diff, osg::Vec3f(0, 0, 1)) * movementFromAnimation;
+                        movementFromAnimation = vsg::quat(Misc::VsgMath::makeRotateFromAxis(diff, vsg::vec3(0, 0, 1)))
+                            * movementFromAnimation;
                     }
 
-                    movement = movementFromAnimation;
+                    if (inertialActive && movement.x == 0.0f && movement.y == 0.0f)
+                    {
+                        movement.x = 0.0f;
+                        movement.y = 0.0f;
+                    }
+                    else
+                    {
+                        movement = movementFromAnimation;
+                    }
                 }
-                else
+                else if (!intended)
                 {
-                    movement = osg::Vec3f();
+                    movement = vsg::vec3();
                 }
             }
             else if (mSkipAnim)
             {
-                movement = osg::Vec3f();
+                movement = vsg::vec3();
             }
 
             if (mFloatToSurface && world->isSwimming(mPtr))
@@ -2495,18 +3497,73 @@ namespace MWMechanics
                                 .getModifier()
                             > 0))
                 {
-                    movement.z() = 1.0;
+                    movement.z = 1.0;
                 }
             }
 
-            movement.x() *= scale;
-            movement.y() *= scale;
+            movement.x *= scale;
+            movement.y *= scale;
             world->queueMovement(mPtr, movement);
         }
 
         mSkipAnim = false;
 
-        mAnimation->enableHeadAnimation(cls.isActor() && !cls.getCreatureStats(mPtr).isDead());
+        if (mActor)
+        {
+            mActor->manualAnimation(mPtr.getRefData().getPosition().rot[0], duration);
+            // OpenEden (task 0011): foot IK, procedural lean and compound hitboxes run after the animation and the
+            // manual bone rotations, on the main thread, before the scene update skins the actor.
+            if (mIkController)
+            {
+                mIkController->update(duration);
+                mIkController->applyPostAnimation(duration);
+            }
+            // OpenEden (task 0106): a dead NPC's skeleton follows its ragdoll. For a living actor this is one
+            // bool test, and with the setting off nothing more happens for a dead one either.
+            updateRagdoll(duration);
+            if (mWielding)
+            {
+                if (mWeaponType != 0 && !mCurrentWeapon.empty())
+                {
+                    ESM::WeaponType::Class weaponClass = getWeaponType(mWeaponType)->mWeaponClass;
+                    mWielding->weaponAnimationTime = mAnimation->getCurrentTime(mCurrentWeapon);
+                    // Note: controllers for ranged weapon should use time for beginning of animation to play shooting
+                    // properly, for other weapons they should use absolute time. Some mods rely on this behaviour (to
+                    // rotate throwing projectiles, for example)
+                    if (weaponClass == ESM::WeaponType::Ranged)
+                        mWielding->weaponAnimationTime -= mAnimation->getStartTime(mCurrentWeapon);
+                }
+                else
+                    mWielding->weaponAnimationTime = 0;
+
+                if (mNpc)
+                {
+                    auto soundMgr = MWBase::Environment::get().getSoundManager();
+                    mNpc->setFacialState(!cls.getCreatureStats(mPtr).isDead(), soundMgr->sayActive(mPtr),
+                        soundMgr->getSaySoundLoudness(mPtr));
+                    if (Settings::face().mSpeechCurves || mSpeech)
+                        updateFacialSpeech();
+                    if (mPlayer)
+                    {
+                        mPlayer->busy = mAnimation->isPriorityActive(Priority_Hit)
+                            || mAnimation->isPriorityActive(Priority_Weapon)
+                            || mAnimation->isPriorityActive(Priority_Knockdown)
+                            || mAnimation->isPriorityActive(Priority_Death);
+                    }
+                    for (auto& [soundId, sound] : mPlayingSounds)
+                    {
+                        if (!mNpc->soundsToPlay.count(soundId))
+                            soundMgr->stopSound(sound);
+                    }
+                    for (auto& soundId : mNpc->soundsToPlay)
+                    {
+                        if (mPlayingSounds.find(soundId) == mPlayingSounds.end())
+                            mPlayingSounds[soundId] = soundMgr->playSound3D(
+                                mPtr, soundId, 1.0f, 1.0f, MWSound::Type::Sfx, MWSound::PlayMode::Loop);
+                    }
+                }
+            }
+        }
     }
 
     void CharacterController::persistAnimationState() const
@@ -2554,7 +3611,7 @@ namespace MWMechanics
                 entry.mGroup = animation.mGroup;
                 entry.mLoopCount = static_cast<uint32_t>(
                     std::min<uint64_t>(animation.mLoopCount, std::numeric_limits<uint32_t>::max()));
-                entry.mLooping = mAnimation->isLoopingAnimation(entry.mGroup);
+                entry.mLooping = isLoopingAnimation(entry.mGroup);
                 entry.mScripted = true;
                 entry.mStartKey = "start";
                 entry.mStopKey = "stop";
@@ -2575,7 +3632,7 @@ namespace MWMechanics
         }
     }
 
-    void CharacterController::playBlendedAnimation(const std::string& groupname, const MWRender::AnimPriority& priority,
+    void CharacterController::playBlendedAnimation(const std::string& groupname, const MWAnim::Priority& priority,
         int blendMask, bool autodisable, float speedmult, std::string_view start, std::string_view stop,
         float startpoint, uint32_t loops, bool loopfallback) const
     {
@@ -2596,7 +3653,7 @@ namespace MWMechanics
         if (isScriptedAnimPlaying() && !scripted)
             return true;
 
-        bool looping = mAnimation->isLoopingAnimation(groupname);
+        bool looping = isLoopingAnimation(groupname);
 
         // If this animation is a looped animation that is already playing
         // and has not yet reached the end of the loop, allow it to continue animating with its existing loop count
@@ -2657,7 +3714,7 @@ namespace MWMechanics
         return true;
     }
 
-    bool CharacterController::playGroupLua(std::string_view groupname, float speed, std::string_view startKey,
+    bool CharacterController::playGroupLua(std::string_view groupname, float playSpeed, std::string_view startKey,
         std::string_view stopKey, uint32_t loops, bool forceLoop)
     {
         // Note: In mwscript, "idle" is a special case used to clear the anim queue.
@@ -2673,9 +3730,9 @@ namespace MWMechanics
         entry.mLoopCount = loops;
         entry.mStartKey = startKey;
         entry.mStopKey = stopKey;
-        entry.mLooping = mAnimation->isLoopingAnimation(groupname) || forceLoop;
+        entry.mLooping = isLoopingAnimation(groupname) || forceLoop;
         entry.mScripted = true;
-        entry.mSpeed = speed;
+        entry.mSpeed = playSpeed;
         entry.mTime = 0;
 
         if (mAnimQueue.size() > 1)
@@ -2706,6 +3763,48 @@ namespace MWMechanics
             return mAnimQueue.front().mScripted;
 
         return false;
+    }
+
+    bool CharacterController::isLoopingAnimation(std::string_view group) const
+    {
+        return mAnimation && MWMechanics::isLoopingAnimation(*mAnimation, group);
+    }
+
+    bool isLoopingAnimation(const MWAnim::Play& animation, std::string_view group)
+    {
+        // Moved here from OpenMW 0.51's MWRender::Animation::isLoopingAnimation, as MWAnim::Play is a component and
+        // the weapon short groups belong to mechanics.
+        // In Morrowind, a some animation groups are always considered looping, regardless
+        // of loop start/stop keys.
+        // To be match vanilla behavior we probably only need to check this list, but we don't
+        // want to prevent modded animations with custom group names from looping either.
+        static const std::unordered_set<std::string_view> loopingAnimations = { "walkforward", "walkback", "walkleft",
+            "walkright", "swimwalkforward", "swimwalkback", "swimwalkleft", "swimwalkright", "runforward", "runback",
+            "runleft", "runright", "swimrunforward", "swimrunback", "swimrunleft", "swimrunright", "sneakforward",
+            "sneakback", "sneakleft", "sneakright", "turnleft", "turnright", "swimturnleft", "swimturnright",
+            "spellturnleft", "spellturnright", "torch", "idle", "idle2", "idle3", "idle4", "idle5", "idle6", "idle7",
+            "idle8", "idle9", "idlesneak", "idlestorm", "idleswim", "jump", "inventoryhandtohand",
+            "inventoryweapononehand", "inventoryweapontwohand", "inventoryweapontwowide" };
+        static const std::vector<std::string_view> shortGroups = getAllWeaponTypeShortGroups();
+
+        if (animation.getTextKeyTime(std::string(group) + ": loop start") >= 0)
+            return true;
+
+        // Most looping animations have variants for each weapon type shortgroup.
+        // Just remove the shortgroup instead of enumerating all of the possible animation groupnames.
+        // Make sure we pick the longest shortgroup so e.g. "bow" doesn't get picked over "crossbow"
+        // when the shortgroup is crossbow.
+        std::size_t suffixLength = 0;
+        for (std::string_view suffix : shortGroups)
+        {
+            if (suffix.length() > suffixLength && group.ends_with(suffix))
+            {
+                suffixLength = suffix.length();
+            }
+        }
+        group.remove_suffix(suffixLength);
+
+        return loopingAnimations.count(group) > 0;
     }
 
     bool CharacterController::isAnimPlaying(std::string_view groupName) const
@@ -2741,7 +3840,7 @@ namespace MWMechanics
         if (clearScriptedAnims)
         {
             if (mAnimation)
-                mAnimation->setPlayScriptedOnly(false);
+                setPlayScriptedOnly(false);
             mAnimQueue.clear();
             return;
         }
@@ -2749,10 +3848,15 @@ namespace MWMechanics
         std::erase_if(mAnimQueue, [](const AnimationQueueEntry& entry) { return !entry.mScripted; });
     }
 
-    void CharacterController::forceStateUpdate()
+    void CharacterController::forceStateUpdate(MWAnim::Object* obj)
     {
-        if (!mAnimation)
-            return;
+        const bool newAnimation = obj->animation.get() != mAnimation;
+        mAnimation = obj->animation.get();
+        // A rebuilt model (werewolf, vampire, camera reattachment) brings new bones: the pose driver and the IK
+        // controller hold pointers into the old ones, so they are rebuilt too.
+        if (newAnimation && mActor)
+            createPoseControllers();
+
         clearAnimQueue();
 
         // Make sure we canceled the current attack or spellcasting,
@@ -2809,8 +3913,12 @@ namespace MWMechanics
         // Keeping track of when to stop a continuous VFX seems to be very difficult to do inside the spells code,
         // as it's extremely spread out (ActiveSpells, Spells, InventoryStore effects, etc...) so we do it here.
 
+        if (!mObject)
+            return;
+
         // Stop any effects that are no longer active
-        std::vector<std::string_view> effects = mAnimation->getLoopingEffects();
+        std::vector<std::string> effects;
+        MWAnim::getLoopingEffects(*mObject->node(), effects);
 
         for (std::string_view effectStr : effects)
         {
@@ -2824,33 +3932,35 @@ namespace MWMechanics
                             .getOrDefault(MWMechanics::EffectKey(effectId))
                             .getMagnitude()
                         <= 0))
-                mAnimation->removeEffect(effectStr);
+                MWAnim::removeEffect(*mObject->node(), effectStr);
         }
     }
 
     void CharacterController::updateMagicEffects() const
     {
-        if (!mPtr.getClass().isActor())
+        if (!mActor)
             return;
 
-        float light = mPtr.getClass()
-                          .getCreatureStats(mPtr)
-                          .getMagicEffects()
-                          .getOrDefault(ESM::MagicEffect::Light)
-                          .getMagnitude();
-        mAnimation->setLightEffect(light);
+        auto& stats = mPtr.getClass().getCreatureStats(mPtr);
+
+        float light = stats.getMagicEffects().getOrDefault(ESM::MagicEffect::Light).getMagnitude();
+        light *= std::ceil(Constants::UnitsPerFoot) * /*arbitraryMultiplierToMakeCutoffLessObvious*/ 3;
+        MWAnim::setLightEffect(*mObject, light);
 
         // If you're dead you don't care about whether you've started/stopped being a vampire or not
-        if (mPtr.getClass().getCreatureStats(mPtr).isDead())
+        if (stats.isDead())
             return;
 
-        bool vampire = mPtr.getClass()
-                           .getCreatureStats(mPtr)
-                           .getMagicEffects()
-                           .getOrDefault(ESM::MagicEffect::Vampirism)
-                           .getMagnitude()
-            > 0.0f;
-        mAnimation->setVampire(vampire);
+        if (mNpc)
+        {
+            bool vampire = mPtr.getClass()
+                               .getCreatureStats(mPtr)
+                               .getMagicEffects()
+                               .getOrDefault(ESM::MagicEffect::Vampirism)
+                               .getMagnitude()
+                > 0.0f;
+            mNpc->setVampire(vampire);
+        }
     }
 
     void CharacterController::setVisibility(float visibility) const
@@ -2885,8 +3995,7 @@ namespace MWMechanics
             visibility = std::min(visibility, alpha);
         }
 
-        // TODO: implement a dithering shader rather than just change object transparency.
-        mAnimation->setAlpha(visibility);
+        MWRender::setTransparency(*mObject, visibility);
     }
 
     std::string_view CharacterController::getMovementBasedAttackType() const
@@ -2933,7 +4042,8 @@ namespace MWMechanics
     bool CharacterController::isTurning() const
     {
         return mMovementState == CharState_TurnLeft || mMovementState == CharState_TurnRight
-            || mMovementState == CharState_SwimTurnLeft || mMovementState == CharState_SwimTurnRight;
+            || mMovementState == CharState_SwimTurnLeft || mMovementState == CharState_SwimTurnRight
+            || mMovementState == CharState_TurnLeft90 || mMovementState == CharState_TurnRight90;
     }
 
     bool CharacterController::isRecovery() const
@@ -2958,12 +4068,80 @@ namespace MWMechanics
         return mMovementState == CharState_RunForward || mMovementState == CharState_RunBack
             || mMovementState == CharState_RunLeft || mMovementState == CharState_RunRight
             || mMovementState == CharState_SwimRunForward || mMovementState == CharState_SwimRunBack
-            || mMovementState == CharState_SwimRunLeft || mMovementState == CharState_SwimRunRight;
+            || mMovementState == CharState_SwimRunLeft || mMovementState == CharState_SwimRunRight
+            || mMovementState == CharState_RunStart || mMovementState == CharState_RunStop
+            || mMovementState == CharState_RunSkid;
     }
 
     void CharacterController::setAttackingOrSpell(bool attackingOrSpell) const
     {
         mPtr.getClass().getCreatureStats(mPtr).setAttackingOrSpell(attackingOrSpell);
+    }
+
+    void CharacterController::showWeapons(bool show)
+    {
+        if (mWielding)
+        {
+            mWielding->show(MWAnim::Wielding::Wield::Weapon, show);
+            // If we remove/hide weapon from player, we should reset attack animation as well
+            if (/*mPtr == MWMechanics::getPlayer() &&*/ !show)
+                mPtr.getClass().getCreatureStats(mPtr).setAttackingOrSpell(false);
+        }
+    }
+
+    void CharacterController::showCarriedLeft(bool show)
+    {
+        if (mWielding)
+            mWielding->show(MWAnim::Wielding::Wield::CarriedLeft, show);
+    }
+
+    void CharacterController::showAmmo(bool show)
+    {
+        if (mWielding)
+            mWielding->show(MWAnim::Wielding::Wield::Ammo, show);
+    }
+
+    void CharacterController::releaseShot()
+    {
+        auto& inv = mPtr.getClass().getInventoryStore(mPtr);
+        auto weapon = inv.getSlot(MWWorld::InventoryStore::Slot_CarriedRight);
+        if (weapon == inv.end() || weapon->getType() != ESM::Weapon::sRecordId)
+            return;
+
+        // The orientation of the launched projectile. Always the same as the actor orientation, even if the ArrowBone's
+        // orientation dictates otherwise.
+        vsg::quat vsgOrient = vsg::quat(mPtr.getRefData().getPosition().rot[0], vsg::vec3(-1, 0, 0))
+            * vsg::quat(mPtr.getRefData().getPosition().rot[2], vsg::vec3(0, 0, -1));
+        auto orient = vsg::dquat(vsgOrient.x, vsgOrient.y, vsgOrient.z, vsgOrient.w);
+
+        applyFatigueLoss(mPtr, *weapon, mAttackStrength);
+
+        if (getWeaponType(weapon->get<ESM::Weapon>()->mBase->mData.mType)->mWeaponClass == ESM::WeaponType::Thrown)
+        {
+            auto path = mWielding->getWieldWorldTransform(MWAnim::Wielding::Wield::Weapon);
+            if (path.empty())
+                return;
+            auto vsgLaunchPos = vsgUtil::computePosition(path);
+            auto launchPos = vsg::vec3(vsgLaunchPos.x, vsgLaunchPos.y, vsgLaunchPos.z);
+
+            throwWeapon(mPtr, *weapon, mAttackStrength, launchPos, orient);
+            showWeapons(false);
+            inv.remove(*weapon, 1);
+        }
+        else
+        {
+            auto ammo = inv.getSlot(MWWorld::InventoryStore::Slot_Ammunition);
+            if (ammo == inv.end())
+                return;
+
+            auto path = mWielding->getWieldWorldTransform(MWAnim::Wielding::Wield::Ammo);
+            if (path.empty())
+                return;
+            auto vsgLaunchPos = vsgUtil::computePosition(path);
+            auto launchPos = vsg::vec3(vsgLaunchPos.x, vsgLaunchPos.y, vsgLaunchPos.z);
+            shoot(mPtr, *ammo, *weapon, mAttackStrength, launchPos, orient);
+            inv.remove(*ammo, 1);
+        }
     }
 
     void CharacterController::castSpell(const ESM::RefId& spellId, bool scriptedSpell)
@@ -3019,12 +4197,6 @@ namespace MWMechanics
         return mPtr.getClass().getCreatureStats(mPtr).getAttackType();
     }
 
-    void CharacterController::setActive(int active) const
-    {
-        if (mAnimation)
-            mAnimation->setActive(active);
-    }
-
     void CharacterController::setHeadTrackTarget(const MWWorld::ConstPtr& target)
     {
         mHeadTrackTarget = target;
@@ -3062,25 +4234,30 @@ namespace MWMechanics
             case CharState_SwimWalkLeft:
             case CharState_SwimRunLeft:
             case CharState_WalkLeft:
-                return osg::PI_2f;
+                return Misc::VsgMath::PI_2f;
             case CharState_RunRight:
             case CharState_SneakRight:
             case CharState_SwimWalkRight:
             case CharState_SwimRunRight:
             case CharState_WalkRight:
-                return -osg::PI_2f;
+                return -Misc::VsgMath::PI_2f;
             case CharState_RunForward:
             case CharState_SneakForward:
             case CharState_SwimRunForward:
             case CharState_SwimWalkForward:
             case CharState_WalkForward:
-                return mAnimation->getLegsYawRadians();
+            case CharState_WalkStart:
+            case CharState_RunStart:
+            case CharState_WalkStop:
+            case CharState_RunStop:
+            case CharState_RunSkid:
+                return mActor->legsYawRadians;
             case CharState_RunBack:
             case CharState_SneakBack:
             case CharState_SwimWalkBack:
             case CharState_SwimRunBack:
             case CharState_WalkBack:
-                return mAnimation->getLegsYawRadians() - osg::PIf;
+                return mActor->legsYawRadians - Misc::VsgMath::PIf;
             default:
                 return 0.0f;
         }
@@ -3088,7 +4265,9 @@ namespace MWMechanics
 
     void CharacterController::updateHeadTracking(float duration)
     {
-        const osg::Node* head = mAnimation->getNode("Bip01 Head");
+        if (!mActor)
+            return;
+        auto head = mActor->getHead();
         if (!head)
             return;
 
@@ -3097,61 +4276,51 @@ namespace MWMechanics
 
         if (!mHeadTrackTarget.isEmpty())
         {
-            osg::NodePathList nodepaths = head->getParentalNodePaths();
-            if (nodepaths.empty())
-                return;
-            osg::Matrixf mat = osg::computeLocalToWorld(nodepaths[0]);
-            osg::Vec3f headPos = mat.getTrans();
-
-            osg::Vec3f direction;
-            if (const MWRender::Animation* anim = MWBase::Environment::get().getWorld()->getAnimation(mHeadTrackTarget))
+            vsg::vec3 direction;
+            if (auto* anim = MWBase::Environment::get().getWorld()->getAnimation(mHeadTrackTarget))
             {
-                const osg::Node* node = anim->getNode("Head");
-                if (node == nullptr)
-                    node = anim->getNode("Bip01 Head");
-                if (node != nullptr)
-                {
-                    nodepaths = node->getParentalNodePaths();
-                    if (!nodepaths.empty())
-                        direction = osg::computeLocalToWorld(nodepaths[0]).getTrans() - headPos;
-                }
+                auto node = anim->headTransform();
+                if (!node.empty())
+                    direction
+                        = vsgUtil::computePosition(node) - vsgUtil::computePosition(mActor->worldTransform(*head));
                 else
+                {
                     // no head node to look at, fall back to look at center of collision box
                     direction = MWBase::Environment::get().getWorld()->aimToTarget(mPtr, mHeadTrackTarget, false);
+                }
             }
-            direction.normalize();
+            Misc::VsgMath::normalizeInPlace(direction);
 
-            if (!mPtr.getRefData().getBaseNode())
-                return;
-            const osg::Vec3f actorDirection = mPtr.getRefData().getBaseNode()->getAttitude() * osg::Vec3f(0, 1, 0);
+            auto actorDirection = MWAnim::forward(mPtr.getRefData().getPosition());
 
-            zAngleRadians
-                = std::atan2(actorDirection.x(), actorDirection.y()) - std::atan2(direction.x(), direction.y());
-            zAngleRadians = static_cast<float>(
-                Misc::normalizeAngle(zAngleRadians - mAnimation->getHeadYaw()) + mAnimation->getHeadYaw());
-            zAngleRadians *= (1 - direction.z() * direction.z());
-            xAngleRadians = std::asin(direction.z());
+            zAngleRadians = std::atan2(actorDirection.x, actorDirection.y) - std::atan2(direction.x, direction.y);
+            zAngleRadians = Misc::normalizeAngle(zAngleRadians - mActor->headYawRadians) + mActor->headYawRadians;
+            zAngleRadians *= (1 - direction.z * direction.z);
+            xAngleRadians = std::asin(direction.z);
         }
 
-        const float xLimit = osg::DegreesToRadians(40.f);
-        const float zLimit = osg::DegreesToRadians(30.f);
-        float zLimitOffset = mAnimation->getUpperBodyYawRadians();
+        const float xLimit = Misc::VsgMath::inDegrees(40.f);
+        const float zLimit = Misc::VsgMath::inDegrees(30.f);
+        const float zLimitOffset = mActor->upperBodyYawRadians;
         xAngleRadians = std::clamp(xAngleRadians, -xLimit, xLimit);
         zAngleRadians = std::clamp(zAngleRadians, -zLimit + zLimitOffset, zLimit + zLimitOffset);
 
         float factor = duration * 5;
         factor = std::min(factor, 1.f);
-        xAngleRadians = (1.f - factor) * mAnimation->getHeadPitch() + factor * xAngleRadians;
-        zAngleRadians = (1.f - factor) * mAnimation->getHeadYaw() + factor * zAngleRadians;
+        xAngleRadians = (1.f - factor) * mActor->headPitchRadians + factor * xAngleRadians;
+        zAngleRadians = (1.f - factor) * mActor->headYawRadians + factor * zAngleRadians;
 
-        mAnimation->setHeadPitch(xAngleRadians);
-        mAnimation->setHeadYaw(zAngleRadians);
+        mActor->headPitchRadians = xAngleRadians;
+        mActor->headYawRadians = zAngleRadians;
     }
 
     MWWorld::MovementDirectionFlags CharacterController::getSupportedMovementDirections() const
     {
         if (!mAnimation)
             return 0;
+        MWWorld::MovementDirectionFlags result = 0;
+        std::span<const std::string_view> prefixes;
+
         using namespace std::string_view_literals;
         // There are fallbacks in the CharacterController::refreshMovementAnims for certain animations. Arrays below
         // represent them.
@@ -3169,38 +4338,55 @@ namespace MWMechanics
             case CharState_Idle:
             case CharState_IdleSwim:
             case CharState_IdleSneak:
-                return mAnimation->getSupportedMovementDirections(all);
+                prefixes = all;
+                break;
             case CharState_WalkForward:
             case CharState_WalkBack:
             case CharState_WalkLeft:
             case CharState_WalkRight:
-                return mAnimation->getSupportedMovementDirections(walk);
+            case CharState_WalkStart:
+            case CharState_WalkStop:
+                prefixes = walk;
+                break;
             case CharState_SwimWalkForward:
             case CharState_SwimWalkBack:
             case CharState_SwimWalkLeft:
             case CharState_SwimWalkRight:
-                return mAnimation->getSupportedMovementDirections(swimWalk);
+                prefixes = swimWalk;
+                break;
             case CharState_RunForward:
             case CharState_RunBack:
             case CharState_RunLeft:
             case CharState_RunRight:
-                return mAnimation->getSupportedMovementDirections(run);
+            case CharState_RunStart:
+            case CharState_RunStop:
+            case CharState_RunSkid:
+                prefixes = run;
+                break;
+            case CharState_TurnLeft90:
+            case CharState_TurnRight90:
+                prefixes = all;
+                break;
             case CharState_SwimRunForward:
             case CharState_SwimRunBack:
             case CharState_SwimRunLeft:
             case CharState_SwimRunRight:
-                return mAnimation->getSupportedMovementDirections(swimRun);
+                prefixes = swimRun;
+                break;
             case CharState_SneakForward:
             case CharState_SneakBack:
             case CharState_SneakLeft:
             case CharState_SneakRight:
-                return mAnimation->getSupportedMovementDirections(sneak);
+                prefixes = sneak;
+                break;
             case CharState_TurnLeft:
             case CharState_TurnRight:
-                return mAnimation->getSupportedMovementDirections(all);
+                prefixes = all;
+                break;
             case CharState_SwimTurnLeft:
             case CharState_SwimTurnRight:
-                return mAnimation->getSupportedMovementDirections(swim);
+                prefixes = swim;
+                break;
             case CharState_Death1:
             case CharState_Death2:
             case CharState_Death3:
@@ -3218,9 +4404,27 @@ namespace MWMechanics
             case CharState_SwimKnockDown:
             case CharState_SwimKnockOut:
             case CharState_Block:
-                return mAnimation->getSupportedMovementDirections(all);
+                prefixes = all;
+                break;
         }
-        return 0;
+
+        auto addMovementDirections = [&result, &prefixes](const std::string& animation) {
+            if (std::find_if(
+                    prefixes.begin(), prefixes.end(), [&](std::string_view v) { return animation.starts_with(v); })
+                == prefixes.end())
+                return;
+            else if (animation.ends_with("forward"))
+                result |= MWWorld::MovementDirectionFlag_Forward;
+            else if (animation.ends_with("back"))
+                result |= MWWorld::MovementDirectionFlag_Back;
+            else if (animation.ends_with("left"))
+                result |= MWWorld::MovementDirectionFlag_Left;
+            else if (animation.ends_with("right"))
+                result |= MWWorld::MovementDirectionFlag_Right;
+        };
+        mAnimation->listAnimationGroups(addMovementDirections);
+
+        return result;
     }
 
 }

@@ -4,17 +4,14 @@
 #include "luamanagerimp.hpp"
 
 #include "../mwbase/environment.hpp"
+#include "../mwbase/inputmanager.hpp"
 #include "../mwbase/mechanicsmanager.hpp"
 #include "../mwbase/world.hpp"
 
-#include "../mwrender/postprocessor.hpp"
-#include "../mwrender/renderingmanager.hpp"
-
-#include <components/resource/resourcesystem.hpp>
-#include <components/resource/scenemanager.hpp>
-#include <components/shader/shadermanager.hpp>
+#include "../mwinput/actions.hpp"
 
 #include <components/lua/luastate.hpp>
+#include <components/settings/navmeshrendermode.hpp>
 
 namespace MWLua
 {
@@ -57,6 +54,13 @@ namespace MWLua
 
         api["reloadLua"] = []() { MWBase::Environment::get().getLuaManager()->reloadAllScripts(); };
 
+        // Baseline / gold-render helper: fires the same code path as pressing F12.
+        // Screenshot lands in <userdata>/screenshots/ using the configured format.
+        api["takeScreenshot"] = [context]() {
+            context.mLuaManager->addAction(
+                [] { MWBase::Environment::get().getInputManager()->executeAction(MWInput::A_Screenshot); });
+        };
+
         api["NAV_MESH_RENDER_MODE"]
             = LuaUtil::makeStrictReadOnly(LuaUtil::tableFromPairs<std::string_view, Settings::NavMeshRenderMode>(view,
                 {
@@ -66,33 +70,12 @@ namespace MWLua
 
         api["setNavMeshRenderMode"] = [context](Settings::NavMeshRenderMode value) {
             context.mLuaManager->addAction(
-                [value] { MWBase::Environment::get().getWorld()->getRenderingManager()->setNavMeshMode(value); });
+                [value] { MWBase::Environment::get().getWorld()->setNavMeshRenderMode(value); });
         };
 
-        api["triggerShaderReload"] = [context]() {
-            context.mLuaManager->addAction([] {
-                auto world = MWBase::Environment::get().getWorld();
+        api["triggerShaderReload"] = [/*context*/]() {};
 
-                world->getRenderingManager()
-                    ->getResourceSystem()
-                    ->getSceneManager()
-                    ->getShaderManager()
-                    .triggerShaderReload();
-                world->getPostProcessor()->triggerShaderReload();
-            });
-        };
-
-        api["setShaderHotReloadEnabled"] = [context](bool value) {
-            context.mLuaManager->addAction([value] {
-                auto world = MWBase::Environment::get().getWorld();
-                world->getRenderingManager()
-                    ->getResourceSystem()
-                    ->getSceneManager()
-                    ->getShaderManager()
-                    .setHotReloadEnabled(value);
-                world->getPostProcessor()->mEnableLiveReload = value;
-            });
-        };
+        api["setShaderHotReloadEnabled"] = [/*context*/](bool /*value*/) {};
 
         return LuaUtil::makeReadOnly(api);
     }

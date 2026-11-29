@@ -5,9 +5,12 @@
 #include <mutex>
 #include <utility>
 
-#include <osg/Vec3d>
+#include <components/misc/vsgmath.hpp>
 
-#include <BulletCollision/CollisionDispatch/btCollisionObject.h>
+#include <vsg/maths/vec3.h>
+
+#include <Jolt/Jolt.h>
+#include <Jolt/Physics/PhysicsSystem.h>
 
 #include "../mwworld/ptr.hpp"
 
@@ -16,9 +19,8 @@ namespace MWPhysics
     class PtrHolder
     {
     public:
-        explicit PtrHolder(const MWWorld::Ptr& ptr, const osg::Vec3f& position)
+        explicit PtrHolder(const MWWorld::Ptr& ptr, const vsg::vec3& position)
             : mPtr(ptr)
-            , mSimulationPosition(position)
             , mPosition(position)
             , mPreviousPosition(position)
         {
@@ -30,33 +32,46 @@ namespace MWPhysics
 
         MWWorld::Ptr getPtr() const { return mPtr; }
 
-        btCollisionObject* getCollisionObject() const { return mCollisionObject.get(); }
-
-        void setVelocity(osg::Vec3f velocity) { mVelocity = velocity; }
-
-        osg::Vec3f velocity() { return std::exchange(mVelocity, osg::Vec3f()); }
-
-        void setSimulationPosition(const osg::Vec3f& position) { mSimulationPosition = position; }
-
-        osg::Vec3f getSimulationPosition() const { return mSimulationPosition; }
-
-        void setPosition(const osg::Vec3f& position)
+        const JPH::BodyID getPhysicsBody() const
         {
-            mPreviousPosition = mPosition;
-            mPosition = position;
+            assert(mPhysicsBody != nullptr);
+            if (mPhysicsBody == nullptr)
+            {
+                return JPH::BodyID();
+            }
+            return mPhysicsBody->GetID();
         }
 
-        osg::Vec3d getPosition() const { return mPosition; }
+        virtual void setVelocity(vsg::vec3 velocity) { mVelocity = velocity; }
 
-        osg::Vec3d getPreviousPosition() const { return mPreviousPosition; }
+        vsg::vec3 velocity() { return std::exchange(mVelocity, vsg::vec3()); }
+
+        // Assumed static by default, override if not
+        virtual vsg::vec3 getSimulationPosition() const { return vsg::vec3(mPosition); }
+
+        void setPosition(const vsg::vec3& position)
+        {
+            mPreviousPosition = mPosition;
+            mPosition = vsg::dvec3(position);
+        }
+
+        vsg::dvec3 getPosition() const { return mPosition; }
+
+        vsg::dvec3 getPreviousPosition() const { return mPreviousPosition; }
+
+        virtual void onContactAdded(
+            const JPH::Body& withBody, const JPH::ContactManifold& inManifold, JPH::ContactSettings& ioSettings)
+        {
+        }
+
+        virtual bool onContactValidate(const JPH::Body& withBody) { return true; }
 
     protected:
         MWWorld::Ptr mPtr;
-        std::unique_ptr<btCollisionObject> mCollisionObject;
-        osg::Vec3f mVelocity;
-        osg::Vec3f mSimulationPosition;
-        osg::Vec3d mPosition;
-        osg::Vec3d mPreviousPosition;
+        JPH::Body* mPhysicsBody; // NOTE: memory is managed by Jolt!
+        vsg::vec3 mVelocity;
+        vsg::dvec3 mPosition;
+        vsg::dvec3 mPreviousPosition;
     };
 }
 

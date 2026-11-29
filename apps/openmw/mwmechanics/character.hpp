@@ -1,24 +1,57 @@
 #ifndef GAME_MWMECHANICS_CHARACTER_HPP
 #define GAME_MWMECHANICS_CHARACTER_HPP
 
+#include <components/misc/vsgmath.hpp>
+
+#include <atomic>
 #include <deque>
+#include <memory>
+#include <vsg/maths/vec2.h>
+#include <vsg/maths/vec3.h>
 
 #include <components/esm3/loadweap.hpp>
+#include <vsg/maths/vec3.h>
 
+#include "../mwphysics/ragdolltypes.hpp"
+#include "../mwworld/movementdirection.hpp"
 #include "../mwworld/ptr.hpp"
+#include "ragdollvelocity.hpp"
 
-#include "../mwrender/animation.hpp"
+#include <components/animation/tags.hpp>
+#include <components/face/facespeech.hpp>
+#include <components/mwanimation/groups.hpp>
 
 namespace MWWorld
 {
     class InventoryStore;
 }
-
-namespace MWRender
+namespace MWSound
 {
-    class Animation;
+    class Sound;
+}
+namespace opas::style
+{
+    struct StyleProfile;
 }
 
+namespace MWAnim
+{
+    class Play;
+    class Object;
+    class Actor;
+    class Wielding;
+}
+namespace MWRender
+{
+    class Npc;
+    class Player;
+    class ActorIkController;
+    class ActorRagdollDriver;
+    class ActorRagdollRest;
+    class CreativeMotionPoseDriver;
+    class IntentTracker;
+    struct ActorState;
+}
 namespace MWMechanics
 {
 
@@ -84,6 +117,14 @@ namespace MWMechanics
         CharState_SwimTurnLeft,
         CharState_SwimTurnRight,
 
+        CharState_WalkStart,
+        CharState_RunStart,
+        CharState_WalkStop,
+        CharState_RunStop,
+        CharState_RunSkid,
+        CharState_TurnLeft90,
+        CharState_TurnRight90,
+
         CharState_Death1,
         CharState_Death2,
         CharState_Death3,
@@ -103,6 +144,13 @@ namespace MWMechanics
         CharState_SwimKnockOut,
         CharState_Block
     };
+
+    inline bool isTransitionMovementState(CharacterState state)
+    {
+        return state == CharState_WalkStart || state == CharState_RunStart || state == CharState_WalkStop
+            || state == CharState_RunStop || state == CharState_RunSkid || state == CharState_TurnLeft90
+            || state == CharState_TurnRight90;
+    }
 
     enum class UpperBodyState
     {
@@ -125,12 +173,99 @@ namespace MWMechanics
 
     struct WeaponInfo;
 
-    class CharacterController : public MWRender::Animation::TextKeyListener
+    /// Whether the group loops on this animation: it has a loop start key, or vanilla treats it as looping.
+    bool isLoopingAnimation(const MWAnim::Play& animation, std::string_view group);
+
+    /*
+     * Controls playing animations.
+     */
+    class CharacterController
     {
+        // struct UpdateData {
+        float scale = 1.f;
+        float speed = 0.f;
+        vsg::vec3 movement;
+        vsg::vec3 moved;
+        // Inertial locomotion (OpenEden), carried from preAnimation to postAnimation.
+        bool inertialActive = false;
+        int mTraceLocomotionPhase = 0; // InertialMotion::LocomotionPhase, set in update for the developer trace
+        float smoothedSpeed = 0.f;
+        // Task 0108: the mean root speed (units per second) of the movement cycle at the animation speed this frame,
+        // set by preAnimation, and whether the physics actor was given a stride shape other than one.
+        float mExpectedRootSpeed = 0.f;
+        bool mStrideShapeSet = false;
+        //}
         MWWorld::Ptr mPtr;
         MWWorld::Ptr mWeapon;
-        MWRender::Animation* mAnimation;
+        MWAnim::Play* mAnimation;
+        MWAnim::Object* mObject;
+        MWAnim::Actor* mActor{};
+        MWAnim::Wielding* mWielding{};
+        MWRender::Npc* mNpc{};
+        // Task 0071: this actor's facial-curve playback; created on first use with [Face] speech curves on.
+        std::unique_ptr<::Face::SpeechPlayback> mSpeech;
+        void updateFacialSpeech();
+        MWRender::Player* mPlayer{};
+        // OpenEden's foot IK, procedural lean and compound hitbox driver (task 0011); actors only.
+        std::unique_ptr<MWRender::ActorIkController> mIkController;
+        // Task 0106: the dead NPC's skeleton drawn from its ragdoll ([Physics] creativemotion ragdolls, off by
+        // default).
+        std::unique_ptr<MWRender::ActorRagdollDriver> mRagdollDriver;
+        // The 17 mapped bones in their rest pose, read when the pose controllers are made (setting on only); a death
+        // starts the ragdoll in the pose the bones have then, relative to this.
+        std::unique_ptr<MWRender::ActorRagdollRest> mRagdollRest;
+        bool mSawAlive = false; // this controller saw the actor alive: only then does a death make a ragdoll
+        bool mRagdollTried = false;
+        // Task 0106, second slice (3): the live ragdoll, and whether its corpse has been moved to where it came to
+        // rest (or judged not worth it). Checked every few frames while the ragdoll lives.
+        MWPhysics::ActorRagdollHandle mRagdollHandle;
+        bool mCorpseRestDone = false;
+        ActorVelocityTracker mVelocityTracker; // how the actor moved while alive: the ragdoll starts with it
+        unsigned mCorpseRestFrames = 0;
+        void placeCorpseAtRagdollRest();
+        // CreativeMotion's animation runtime (task 0007, on VSG in task 0011): with "creativemotion animation" it
+        // poses the bones in place of MWAnim::Play's controllers; with only "... compare" it is compared with them.
+        // Actors only; null when both settings are off.
+        std::unique_ptr<MWRender::CreativeMotionPoseDriver> mPoseDriver;
+        bool mPoseDriverApplies = false;
+        // The style layer's per-actor choices (task 0053), set from the console on the main thread: a style name that
+        // replaces the rules, and the layer switched off for this actor. The console only records its choice here and
+        // sets mStyleDirty; runPoseDriver (on the thread that runs the driver) then hands it to the driver, so the
+        // driver is never changed while it runs. mStyleSpeedMps is the smoothed ground speed that the animation
+        // thread writes and the console reads; mStyleCadence is written there and read by update.
+        std::string mStyleChoice;
+        bool mStyleSwitchedOff = false;
+        std::atomic<bool> mStyleDirty{ false };
+        std::atomic<float> mStyleSpeedMps{ 0.f };
+        // Task 0067, stage 1: with "creativemotion preset = natural" the actor's intent (starting, stopping, turn
+        // rate) is worked out each frame and handed to the pose driver with the ActorState. Null otherwise.
+        std::unique_ptr<MWRender::IntentTracker> mIntentTracker;
+        float mIntentPreviousYaw = 0.f;
+        bool mHasIntentPreviousYaw = false;
+        // What preAnimation (main thread) knows about the actor's movement request, for runPoseDriver (an animation
+        // thread, after preAnimation): preAnimation clears the movement settings before the animation runs, so they
+        // cannot be read there (stage 1 review, finding 1).
+        bool mIntentWantsToMove = false;
+        float mIntentSpeedMps = 0.f; // the speed the actor moves at in its current mode (cls.getCurrentSpeed), m/s
+        float mIntentMeasuredMps = -1.f; // inertial locomotion's smoothed speed in m/s; below 0 when not active
+        bool mIntentStanceChanged = false;
+        bool mIntentStanceKnown = false;
+        bool mIntentLastSneak = false;
+        bool mIntentLastRun = false;
+        // The last intent, for the developer trace.
+        struct TraceIntent
+        {
+            bool mValid = false;
+            bool mWants = false;
+            bool mStarting = false;
+            bool mStopping = false;
+            bool mStance = false;
+            float mTurnRate = 0.f;
+        };
+        TraceIntent mTraceIntent;
+        std::atomic<float> mStyleCadence{ 1.f };
 
+        std::map<ESM::RefId, MWSound::Sound*> mPlayingSounds;
         struct AnimationQueueEntry
         {
             std::string mGroup;
@@ -175,7 +310,7 @@ namespace MWMechanics
         float mAttackStrength{ -1.f };
         bool mReadyToHit{ false };
         MWWorld::Ptr mAttackVictim;
-        osg::Vec3f mAttackHitPos;
+        vsg::vec3 mAttackHitPos;
         bool mAttackSuccess{ false };
 
         bool mSkipAnim{ false };
@@ -197,7 +332,7 @@ namespace MWMechanics
         bool mCastingScriptedSpell{ false };
 
         bool mIsMovingBackward{ false };
-        osg::Vec2f mSmoothedSpeed;
+        vsg::vec2 mSmoothedSpeed;
 
         std::string_view getMovementBasedAttackType() const;
 
@@ -209,10 +344,11 @@ namespace MWMechanics
         void resetCurrentWeaponState();
         void resetCurrentDeathState();
 
-        void refreshCurrentAnims(CharacterState idle, CharacterState movement, JumpingState jump, bool force = false);
+        void refreshCurrentAnims(
+            CharacterState idle, CharacterState movementState, JumpingState jump, bool force = false);
         void refreshHitRecoilAnims();
         void refreshJumpAnims(JumpingState jump, bool force = false);
-        void refreshMovementAnims(CharacterState movement, bool force = false);
+        void refreshMovementAnims(CharacterState movementState, bool force = false);
         void refreshIdleAnims(CharacterState idle, bool force = false);
 
         bool updateWeaponState();
@@ -225,6 +361,7 @@ namespace MWMechanics
 
         void updateAnimQueue();
         void playAnimQueue(bool useLoopStart = false);
+        void setPlayScriptedOnly(bool playScriptedOnly) const;
 
         void updateHeadTracking(float duration);
 
@@ -239,9 +376,10 @@ namespace MWMechanics
         std::string chooseRandomGroup(const std::string& prefix, int* num = nullptr) const;
 
         bool updateCarriedLeftVisible(int weaptype) const;
+        bool useShieldAnimations() const;
 
         std::string fallbackShortWeaponGroup(
-            const std::string& baseGroupName, MWRender::Animation::BlendMask* blendMask = nullptr) const;
+            const std::string& baseGroupName, MWAnim::BlendMask* blendMask = nullptr) const;
 
         std::string_view getWeaponAnimation(int weaponType) const;
         std::string_view getWeaponShortGroup(int weaponType) const;
@@ -252,15 +390,19 @@ namespace MWMechanics
         std::string_view getDesiredAttackType() const;
 
         void prepareHit();
+        void showWeapons(bool show);
+        void showCarriedLeft(bool show);
+        void showAmmo(bool show);
+        void releaseShot();
 
         void unpersistAnimationState();
 
-        void playBlendedAnimation(const std::string& groupname, const MWRender::AnimPriority& priority, int blendMask,
+        void playBlendedAnimation(const std::string& groupname, const MWAnim::Priority& priority, int blendMask,
             bool autodisable, float speedmult, std::string_view start, std::string_view stop, float startpoint,
             uint32_t loops, bool loopfallback = false) const;
 
     public:
-        CharacterController(const MWWorld::Ptr& ptr, MWRender::Animation& anim);
+        CharacterController(const MWWorld::Ptr& ptr, MWAnim::Object* anim);
         virtual ~CharacterController();
 
         CharacterController(const CharacterController&) = delete;
@@ -270,27 +412,53 @@ namespace MWMechanics
 
         const MWWorld::Ptr& getPtr() const { return mPtr; }
 
-        void handleTextKey(std::string_view groupname, SceneUtil::TextKeyMap::ConstIterator key,
-            const SceneUtil::TextKeyMap& map) override;
+        void handleTextKeys();
+        void handleTextKey(std::string_view groupname, Anim::Tags::ConstIterator key, const Anim::Tags& map);
 
         // Be careful when to call this, see comment in Actors
         void updateContinuousVfx() const;
 
         void updatePtr(const MWWorld::Ptr& ptr);
 
-        void update(float duration);
+        void update(float duration); // = {
+        void preAnimation(float duration);
+        void runAnimation(float duration); //.supportsUpdateThreads=true
+        void runPoseDriver(float duration); //.supportsUpdateThreads=true
+        /// Developer trace of "creativemotion animation debug", one log line per actor per frame.
+        void traceAnimation(float duration);
+        void updateStrideShape(float duration);
+        /// Creates the IK controller and, when a CreativeMotion setting is on, the pose driver for mAnimation's bones.
+        void createPoseControllers();
+        /// With the comparison mode on (the driver compares and Play writes the bones): logs one CMCOMPARE line with
+        /// the largest difference of each bone group over the driver's life (task 0124, stage C2). Called before the
+        /// driver goes.
+        void reportPoseComparison() const;
+        /// Picks the actor's style (console choice, else the rules of task 0053) and gives it to the pose driver.
+        void configureStyle();
+        /// The style the rules or the console choice give this actor, or null (main thread: may read the VFS).
+        const opas::style::StyleProfile* resolveStyleProfile();
+        MWRender::ActorState currentStyleState() const;
+        void postAnimation(float duration);
+        /// Task 0106. Main thread, in postAnimation: starts the dead NPC's ragdoll once, and draws it every frame.
+        void updateRagdoll(float duration);
+        // }
 
         bool onOpen() const;
         void onClose() const;
 
         void persistAnimationState() const;
         bool playGroup(std::string_view groupname, int mode, uint32_t count, bool scripted = false);
-        bool playGroupLua(std::string_view groupname, float speed, std::string_view startKey, std::string_view stopKey,
-            uint32_t loops, bool forceLoop);
+        /// The cmStyle console command (task 0053): "" describes the actor's style, "on" and "off" switch the layer
+        /// for this actor, anything else is the name of a style to use. Main thread.
+        std::string styleCommand(std::string_view argument);
+        bool playGroupLua(std::string_view groupname, float playSpeed, std::string_view startKey,
+            std::string_view stopKey, uint32_t loops, bool forceLoop);
         void enableLuaAnimations(bool enable);
         void skipAnim();
         bool isAnimPlaying(std::string_view groupName) const;
         bool isScriptedAnimPlaying() const;
+        /// Whether the group loops: it has a loop start key, or vanilla treats it as looping.
+        bool isLoopingAnimation(std::string_view group) const;
         void clearAnimQueue(bool clearScriptedAnims = false);
 
         enum KillResult
@@ -305,7 +473,7 @@ namespace MWMechanics
         void resurrect();
         bool isDead() const { return mDeathState != CharState_None; }
 
-        void forceStateUpdate();
+        void forceStateUpdate(MWAnim::Object* obj);
 
         bool isAttackPreparing() const;
         bool isCastingSpell() const;
@@ -330,9 +498,6 @@ namespace MWMechanics
 
         float getAttackStrength() const;
 
-        /// @see Animation::setActive
-        void setActive(int active) const;
-
         /// Make this character turn its head towards \a target. To turn off head tracking, pass an empty Ptr.
         void setHeadTrackTarget(const MWWorld::ConstPtr& target);
 
@@ -344,4 +509,4 @@ namespace MWMechanics
     };
 }
 
-#endif /* GAME_MWMECHANICS_CHARACTER_HPP */
+#endif

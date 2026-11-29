@@ -3,38 +3,36 @@
 
 #include <filesystem>
 #include <map>
-#include <utility>
 
 #include "../mwbase/statemanager.hpp"
 
 #include "charactermanager.hpp"
 
+namespace MWRender
+{
+    struct ScreenshotInterface;
+}
 namespace MWState
 {
+    /*
+     * Encapsulates game states.
+     */
     class StateManager : public MWBase::StateManager
     {
+        MWRender::ScreenshotInterface& mScreenshotInterface;
         bool mQuitRequest;
-        bool mAskLoadRecent;
-        bool mNewGameRequest = false;
-        std::optional<std::pair<const Character*, std::filesystem::path>> mLoadRequest;
         State mState;
         CharacterManager mCharacterManager;
         double mTimePlayed;
+        // The save most recently loaded or written, offered by askLoadRecent (OpenMW 0.51, bug #7617).
         std::filesystem::path mLastSavegame;
+        std::string mNeutralStartPlace; // task 0207: see setNeutralStartPlace
 
-    private:
-        void cleanup(bool force = false);
-
-        void printSavegameFormatError(const std::string& exceptionText, const std::string& messageBoxText);
-
-        bool confirmLoading(const std::vector<std::string_view>& missingFiles) const;
-
-        void writeScreenshot(std::vector<char>& imageData) const;
-
-        std::map<int, int> buildContentFileIndexMap(const ESM::ESMReader& reader) const;
+        std::vector<std::shared_ptr<GameState>> mGameStates;
 
     public:
-        StateManager(const std::filesystem::path& saves, const std::vector<std::string>& contentFiles);
+        StateManager(const std::filesystem::path& saves, const std::vector<std::string>& contentFiles,
+            MWRender::ScreenshotInterface& screenshotInterface);
 
         void requestQuit() override;
 
@@ -42,20 +40,27 @@ namespace MWState
 
         void askLoadRecent() override;
 
-        void requestNewGame() override { mNewGameRequest = true; }
-        void requestLoad(const Character* character, const std::filesystem::path& filepath) override
-        {
-            mLoadRequest.emplace(character, filepath);
-        }
-
         State getState() const override;
 
-        void newGame(bool bypass = false) override;
+        std::shared_ptr<GameState> getGameState();
+        void pushGameState(std::shared_ptr<GameState> gameState) override;
+        void popGameState(std::shared_ptr<GameState> gameState) override;
+
+        void cleanup(bool force = false);
+
+        void cleanupAndPush(std::shared_ptr<GameState> next, bool forceCleanup = false);
+
+        void newGame(bool /*vsgopenmw-delete-me*/ bypass = false) override;
+        void bypassNewGame(const std::string& startCell);
+        /// Task 0207: the place a neutral session's New Game (from the menu) starts in: `--start` of a run that did
+        /// not skip the menu. Empty: none (the new game then fails with a message).
+        void setNeutralStartPlace(std::string place) { mNeutralStartPlace = std::move(place); }
+
         ///< Start a new game.
         ///
         /// \param bypass Skip new game mechanics.
 
-        void endGame();
+        void endGame() override;
 
         void resumeGame() override;
 
@@ -85,6 +90,18 @@ namespace MWState
         void loadGame(const Character* character, const std::filesystem::path& filepath) override;
         ///< Load a saved game file belonging to the given character.
 
+        /// As newGame and loadGame, for Lua menu scripts; both already run as game states on later frames.
+        void requestNewGame() override;
+        void requestLoad(const Character* character, const std::filesystem::path& filepath) override;
+
+        void error(const std::string& what);
+
+        /// Refuses a new game or a load while the session's game pack has failed (task 0084 leftovers, stage I2b): logs
+        /// the located reason, returns to the main menu with it, and returns true. False when nothing is wrong.
+        bool refuseWhileGamePackFailed();
+
+        void mainMenu();
+
         Character* getCurrentCharacter() override;
         ///< @note May return null.
 
@@ -93,6 +110,9 @@ namespace MWState
         /// iterator.
 
         CharacterIterator characterEnd() override;
+
+        const std::filesystem::path& getLastSavegame() const { return mLastSavegame; }
+        void setLastSavegame(const std::filesystem::path& path) { mLastSavegame = path; }
 
         void update(float duration);
     };

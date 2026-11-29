@@ -17,6 +17,11 @@ class QMenu;
 class QObject;
 class QScrollArea;
 
+namespace CSVRender
+{
+    class WorldspaceWidget;
+}
+
 namespace CSMDoc
 {
     class Document;
@@ -27,10 +32,18 @@ namespace CSMPrefs
     class Setting;
 }
 
+namespace CSMPrefs
+{
+    enum class EditorLayout;
+}
+
 namespace CSVDoc
 {
     class ViewManager;
     class SubView;
+    class StudioShell;
+    class ContextInspector;
+    class ExtensionManagerDialog;
     class Operations;
     class GlobalDebugProfileMenu;
 
@@ -54,6 +67,10 @@ namespace CSVDoc
         Operations* mOperations;
         SubViewFactoryManager mSubViewFactory;
         QMainWindow mSubViewWindow;
+        StudioShell* mShell = nullptr; // child of this window
+        ContextInspector* mInspector = nullptr; // owned by its dock
+        ExtensionManagerDialog* mExtensionManager = nullptr; // a child window, made when first asked for
+        QMenu* mViewMenu = nullptr; // the record table submenus hang off it
         GlobalDebugProfileMenu* mGlobalDebugProfileMenu;
         QScrollArea* mScroll;
         bool mScrollbarOnly;
@@ -81,13 +98,23 @@ namespace CSVDoc
 
         void setupDebugMenu();
 
+        void setupExtensionsMenu();
+        void setupWindowMenu();
         void setupHelpMenu();
+        void setupPanels();
+        CSVRender::WorldspaceWidget* currentViewport() const;
+        void dockSubView(SubView* view);
+        void updateSceneOpen();
+        void changeLayout(CSMPrefs::EditorLayout layout);
 
         void setupUi();
 
         void setupShortcut(const char* name, QAction* action);
 
         void updateActions();
+
+        /// Undo and Redo follow the active stack (the document's or the editor modules'), and a locked document.
+        void updateUndoRedoEnabled();
 
         void exitApplication();
 
@@ -162,6 +189,11 @@ namespace CSVDoc
         void redoActionChanged();
 
         void newView();
+
+        void openMeshFile();
+
+        void openSkyrimCell();
+        void openLodPack();
 
         void save();
 

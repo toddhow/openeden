@@ -8,6 +8,7 @@
 #include "../mwworld/ptr.hpp"
 
 #include "actors.hpp"
+#include "justicerules.hpp"
 #include "npcstats.hpp"
 #include "objects.hpp"
 
@@ -33,12 +34,11 @@ namespace MWMechanics
         Objects mObjects;
         Actors mActors;
 
-        typedef std::pair<ESM::RefId, bool> Owner; // < Owner id, bool isFaction >
-        typedef std::map<Owner, int> OwnerMap; // < Owner, number of stolen items with this id from this owner >
-        typedef std::map<ESM::RefId, OwnerMap> StolenItemsMap;
-        StolenItemsMap mStolenItems;
+        StolenItemsMap mStolenItems; // written as ESM::REC_STLN by write(), read by readRecord()
 
     public:
+        void setUpdateThreads(vsg::ref_ptr<vsgUtil::UpdateThreads> threads);
+
         void buildPlayer();
         ///< build player according to stored class/race/birthsign information. Will
         /// default to the values of the ESM::NPC object, if no explicit information is given.
@@ -142,6 +142,7 @@ namespace MWMechanics
         /// @return Success or error
         bool playAnimationGroup(const MWWorld::Ptr& ptr, std::string_view groupName, int mode, uint32_t number,
             bool scripted = false) override;
+        std::string cmStyleCommand(const MWWorld::Ptr& ptr, std::string_view argument) override;
         bool playAnimationGroupLua(const MWWorld::Ptr& ptr, std::string_view groupName, uint32_t loops, float speed,
             std::string_view startKey, std::string_view stopKey, bool forceLoop) override;
         void enableLuaAnimations(const MWWorld::Ptr& ptr, bool enable) override;
@@ -155,11 +156,11 @@ namespace MWMechanics
         /// paused we may want to do it manually (after equipping permanent enchantment)
         void updateMagicEffects(const MWWorld::Ptr& ptr) override;
 
-        void getObjectsInRange(const osg::Vec3f& position, float radius, std::vector<MWWorld::Ptr>& objects) override;
-        void getActorsInRange(const osg::Vec3f& position, float radius, std::vector<MWWorld::Ptr>& objects) override;
+        void getObjectsInRange(const vsg::vec3& position, float radius, std::vector<MWWorld::Ptr>& objects) override;
+        void getActorsInRange(const vsg::vec3& position, float radius, std::vector<MWWorld::Ptr>& objects) override;
 
         /// Check if there are actors in selected range
-        bool isAnyActorInRange(const osg::Vec3f& position, float radius) override;
+        bool isAnyActorInRange(const vsg::vec3& position, float radius) override;
 
         std::vector<MWWorld::Ptr> getActorsSidingWith(const MWWorld::Ptr& actor) override;
         std::vector<MWWorld::Ptr> getActorsFollowing(const MWWorld::Ptr& actor) override;
@@ -236,20 +237,12 @@ namespace MWMechanics
         bool isRunning(const MWWorld::Ptr& ptr) override;
         bool isSneaking(const MWWorld::Ptr& ptr) override;
 
-        void reportStats(unsigned int frameNumber, osg::Stats& stats) const override;
+        void reportStats(unsigned int frameNumber, Misc::Stats& stats) const override;
 
         int getGreetingTimer(const MWWorld::Ptr& ptr) const override;
         float getAngleToPlayer(const MWWorld::Ptr& ptr) const override;
         GreetingState getGreetingState(const MWWorld::Ptr& ptr) const override;
         void fastForwardAi() const override;
-
-    private:
-        bool canCommitCrimeAgainst(const MWWorld::Ptr& victim, const MWWorld::Ptr& attacker);
-        bool canReportCrime(
-            const MWWorld::Ptr& actor, const MWWorld::Ptr& victim, std::set<MWWorld::Ptr>& playerFollowers);
-
-        bool reportCrime(const MWWorld::Ptr& ptr, const MWWorld::Ptr& victim, OffenseType type,
-            const ESM::RefId& factionId, int arg = 0);
     };
 }
 

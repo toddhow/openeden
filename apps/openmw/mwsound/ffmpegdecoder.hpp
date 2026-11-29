@@ -3,8 +3,8 @@
 
 #include <cstdint>
 
-#include <osg-ffmpeg-videoplayer/libavformatdefines.hpp>
-#include <osg-ffmpeg-videoplayer/libavutildefines.hpp>
+#include <ffmpeg-videoplayer/libavformatdefines.hpp>
+#include <ffmpeg-videoplayer/libavutildefines.hpp>
 
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -77,6 +77,9 @@ namespace MWSound
         std::size_t mFramePos;
 
         double mNextPts;
+
+        // Task 0143: set when the file was a .fuz (Skyrim SE voice line); only used for the log line in close().
+        std::string mFuzName;
 
         SwrContext* mSwr;
         enum AVSampleFormat mOutputSampleFormat;

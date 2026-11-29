@@ -1,19 +1,23 @@
 #ifndef OPENCS_VIEW_WORLDSPACEWIDGET_H
 #define OPENCS_VIEW_WORLDSPACEWIDGET_H
 
+#include <memory>
+#include <optional>
+
 #include <QPoint>
 #include <QTimer>
 
-#include <osg/Vec3d>
-#include <osg/ref_ptr>
+#include <vsg/maths/mat4.h>
+#include <vsg/maths/vec3.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
+#include <apps/opencs/model/module/overlaybuffer.hpp>
 #include <apps/opencs/view/render/tagbase.hpp>
 
 #include "instancedragmodes.hpp"
-#include "objectmarker.hpp"
 #include "scenewidget.hpp"
 
 class QDragEnterEvent;
@@ -30,11 +34,6 @@ namespace CSMDoc
     class Document;
 }
 
-namespace osg
-{
-    class Vec3f;
-}
-
 namespace CSMPrefs
 {
     class Setting;
@@ -44,6 +43,11 @@ namespace CSMWorld
 {
     class CellCoordinates;
     class UniversalId;
+}
+
+namespace CSVRender
+{
+    class PhysicsDebugView;
 }
 
 namespace CSVWidget
@@ -58,13 +62,15 @@ namespace CSVRender
 {
     class Cell;
     class EditMode;
+    class Object;
+    class ObjectMarker;
 
     struct WorldspaceHitResult
     {
         bool hit;
-        osg::ref_ptr<TagBase> tag;
+        vsg::ref_ptr<TagBase> tag;
         unsigned int index0, index1, index2; // indices of mesh vertices
-        osg::Vec3d worldPos;
+        vsg::dvec3 worldPos;
     };
 
     class WorldspaceWidget : public SceneWidget
@@ -79,6 +85,18 @@ namespace CSVRender
         CSVWidget::SceneToolMode* mCameraMode;
         bool mLocked;
         int mDragMode;
+        std::unique_ptr<PhysicsDebugView> mPhysicsView; ///< Null without an editor-wide PhysicsHub.
+        std::unique_ptr<PhysicsDebugView> mModuleOverlay; ///< The editor modules' gizmos (task 0031); null without any.
+        void updateModuleOverlay();
+        void frameUpdate(float dt) override;
+        /// Shows mOverlayData with its labels laid out for the camera as it is now (API 1.2, task 0091).
+        void showOverlayWithLabels();
+        CSMModule::OverlayData mOverlayData; ///< What the modules drew last, labels not yet turned into lines.
+        vsg::dmat4 mLabelViewMatrix; ///< The view matrix the labels were laid out for.
+        unsigned long mOverlayGeneration = ~0ul; ///< The ModuleUi generation the overlay origin was chosen for.
+        float mOverlayOrigin[3] = { 0.f, 0.f, 0.f };
+        /// Where the button that started the drag went down: a drag starts there, not where the first mouse move lands.
+        QPoint mDragPressPos;
         bool mDragging;
         int mDragX;
         int mDragY;
@@ -121,7 +139,7 @@ namespace CSVRender
         };
 
         WorldspaceWidget(CSMDoc::Document& document, QWidget* parent = nullptr);
-        ~WorldspaceWidget() = default;
+        ~WorldspaceWidget();
 
         CSVWidget::SceneToolMode* makeNavigationSelector(CSVWidget::SceneToolbar* parent);
         ///< \attention The created tool is not added to the toolbar (via addTool). Doing that
@@ -182,38 +200,35 @@ namespace CSVRender
         /// \param elementMask Elements to be affected by the select operation
         virtual void selectAllWithSameParentId(int elementMask) = 0;
 
-        virtual void selectInsideCube(const osg::Vec3d& pointA, const osg::Vec3d& pointB, DragMode dragMode) = 0;
+        virtual void selectInsideCube(const vsg::dvec3& pointA, const vsg::dvec3& pointB, DragMode dragMode) = 0;
 
-        virtual void selectWithinDistance(const osg::Vec3d& point, float distance, DragMode dragMode) = 0;
-
-        template <typename Tag>
-        std::optional<WorldspaceHitResult> checkTag(
-            const osgUtil::LineSegmentIntersector::Intersection& intersection) const;
-
-        std::tuple<osg::Vec3d, osg::Vec3d, osg::Vec3d> getStartEndDirection(int pointX, int pointY) const;
-
+        virtual void selectWithinDistance(const vsg::dvec3& point, float distance, DragMode dragMode) = 0;
         /// Return the next intersection with scene elements matched by
         /// \a interactionMask based on \a localPos and the camera vector.
         /// If there is no such intersection, instead a point "in front" of \a localPos will be
         /// returned.
         WorldspaceHitResult mousePick(const QPoint& localPos, unsigned int interactionMask) const;
 
-        virtual std::string getCellId(const osg::Vec3f& point) const = 0;
+        virtual std::string getCellId(const vsg::vec3& point) const = 0;
+
+        /// Runs the drop handling as the window's forwarded Drop event does. For unattended checks, where Qt's own
+        /// delivery of a constructed event did not reach dropEvent (task 0030).
+        void deliverDropForCheck(QDropEvent* event) { dropEvent(event); }
 
         /// \note Returns the cell if it exists, otherwise a null pointer
-        virtual Cell* getCell(const osg::Vec3d& point) const = 0;
+        virtual Cell* getCell(const vsg::dvec3& point) const = 0;
 
         virtual Cell* getCell(const CSMWorld::CellCoordinates& coords) const = 0;
 
-        virtual osg::ref_ptr<TagBase> getSnapTarget(unsigned int elementMask) const = 0;
+        virtual vsg::ref_ptr<TagBase> getSnapTarget(unsigned int elementMask) const = 0;
 
-        virtual std::vector<osg::ref_ptr<TagBase>> getSelection(unsigned int elementMask) const = 0;
+        virtual std::vector<vsg::ref_ptr<TagBase>> getSelection(unsigned int elementMask) const = 0;
 
         virtual void selectGroup(const std::vector<std::string>&) const = 0;
 
         virtual void unhideAll() const = 0;
 
-        virtual std::vector<osg::ref_ptr<TagBase>> getEdited(unsigned int elementMask) const = 0;
+        virtual std::vector<vsg::ref_ptr<TagBase>> getEdited(unsigned int elementMask) const = 0;
 
         virtual void setSubMode(int subMode, unsigned int elementMask) = 0;
 
@@ -222,7 +237,14 @@ namespace CSVRender
 
         EditMode* getEditMode();
 
+        CSVWidget::SceneToolMode* getEditModeSelector() { return mEditMode; }
+
         virtual CSVRender::Object* getObjectByReferenceId(const std::string& id) = 0;
+
+        /// What a press and release at this point does, or a drag between two points in steps, for unattended checks:
+        /// the same calls on the edit mode as the shortcuts make, without Qt's events.
+        void scriptPress(InteractionType type, const QPoint& pos);
+        void scriptDrag(InteractionType type, const QPoint& from, const QPoint& to, int steps);
 
         ObjectMarker* getSelectionMarker() { return mSelectionMarker.get(); }
         const ObjectMarker* getSelectionMarker() const { return mSelectionMarker.get(); }
@@ -260,13 +282,11 @@ namespace CSVRender
 
         void settingChanged(const CSMPrefs::Setting* setting) override;
 
+        void hostReady() override;
+
         void cycleNavigationMode();
 
     private:
-        bool hitBehindMarker(const osg::Vec3d& hitPos) const;
-
-        void handleMarkerHighlight(const int x, const int y);
-
         void dragEnterEvent(QDragEnterEvent* event) override;
 
         void dropEvent(QDropEvent* event) override;
@@ -276,6 +296,9 @@ namespace CSVRender
         virtual std::string getStartupInstruction() = 0;
 
         void handleInteraction(InteractionType type, bool activate);
+
+        /// Lights up the part of the selection marker under the pointer.
+        void handleMarkerHighlight(const QPoint& pos);
 
     public slots:
 

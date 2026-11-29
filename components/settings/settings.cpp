@@ -1,6 +1,8 @@
 #include "settings.hpp"
+#include "neutraldefaults.hpp"
 #include "parser.hpp"
 #include "values.hpp"
+#include "weatherlook.hpp"
 
 #include <charconv>
 #include <filesystem>
@@ -20,6 +22,7 @@
 #include <components/files/configurationmanager.hpp>
 #include <components/misc/strings/algorithm.hpp>
 #include <components/misc/strings/conversion.hpp>
+#include <components/misc/vsgmath.hpp>
 
 namespace Settings
 {
@@ -135,7 +138,8 @@ namespace Settings
         mChangedSettings.clear();
     }
 
-    std::filesystem::path Manager::load(const Files::ConfigurationManager& cfgMgr, bool loadEditorSettings)
+    std::filesystem::path Manager::load(
+        const Files::ConfigurationManager& cfgMgr, bool /*vsgopenmw-fixme(dependency-policy)*/ loadEditorSettings)
     {
         SettingsFileParser parser;
         const std::vector<std::filesystem::path>& paths = cfgMgr.getActiveConfigPaths();
@@ -148,13 +152,13 @@ namespace Settings
 
         if (!loadEditorSettings)
         {
-            defaultSettingsFile = "defaults.bin";
+            defaultSettingsFile = "defaults.cfg";
             userSettingsFile = "settings.cfg";
         }
         else
         {
-            defaultSettingsFile = "defaults-cs.bin";
-            userSettingsFile = "openmw-cs.cfg";
+            defaultSettingsFile = "defaults-cs.cfg";
+            userSettingsFile = "eden-studio.cfg";
         }
 
         // Create the settings manager and load default settings file.
@@ -164,9 +168,21 @@ namespace Settings
                 + "\" was properly installed.");
         parser.loadSettingsFile(defaultsBin, mDefaultSettings, true, false);
 
+        // The editor draws with the game's renderer, which reads the game's settings, so it has those at their defaults
+        // too (task 0014, C2). Its own eden-studio.cfg can override them; the game's settings.cfg is not read.
+        if (loadEditorSettings)
+        {
+            const auto gameDefaults = paths.front() / "defaults.cfg";
+            if (!std::filesystem::exists(gameDefaults))
+                throw std::runtime_error(
+                    "No default settings file found! Make sure the file \"defaults.cfg\" was properly "
+                    "installed.");
+            parser.loadSettingsFile(gameDefaults, mDefaultSettings, true, false);
+        }
+
         const CategorySettingValueMap originalDefaultSettings = mDefaultSettings;
 
-        // Load "settings.cfg" or "openmw-cs.cfg" from every config dir except the last one as additional default
+        // Load "settings.cfg" or "eden-studio.cfg" from every config dir except the last one as additional default
         // settings.
         for (int i = 0; i < static_cast<int>(paths.size()) - 1; ++i)
         {
@@ -175,17 +191,24 @@ namespace Settings
                 parser.loadSettingsFile(additionalDefaults, mDefaultSettings, false, true);
         }
 
-        if (!loadEditorSettings)
-            Settings::StaticValues::initDefaults();
+        Settings::StaticValues::initDefaults();
 
-        // Load "settings.cfg" or "openmw-cs.cfg" from the last config dir as user settings. This path will be used to
+        // Load "settings.cfg" or "eden-studio.cfg" from the last config dir as user settings. This path will be used to
         // save modified settings.
         auto settingspath = paths.back() / userSettingsFile;
         if (std::filesystem::exists(settingspath))
             parser.loadSettingsFile(settingspath, mUserSettings, false, false);
 
+        // Task 0355 (follow-up): a game pack's session has its own defaults (HDR on); nothing for the editor.
         if (!loadEditorSettings)
-            Settings::StaticValues::init();
+            NeutralDefaults::apply(mDefaultSettings, mUserSettings, originalDefaultSettings);
+
+        // Task 0094 stage W6: `[Rendering] weather look` picks the weather settings (as defaults; vanilla changes
+        // nothing).
+        if (!loadEditorSettings)
+            WeatherLook::apply(mDefaultSettings, mUserSettings, originalDefaultSettings);
+
+        Settings::StaticValues::init();
 
         for (const auto& [key, value] : originalDefaultSettings)
             if (!sInitialized.contains(key))
@@ -212,7 +235,7 @@ namespace Settings
             return it->second;
 
         throw std::runtime_error("Trying to retrieve a non-existing setting: [" + std::string(category) + "] "
-            + std::string(setting) + ".\nMake sure the defaults.bin file was properly installed.");
+            + std::string(setting) + ".\nMake sure the defaults.cfg file was properly installed.");
     }
 
     std::vector<std::string> Manager::getStringArray(std::string_view setting, std::string_view category)
@@ -277,7 +300,7 @@ namespace Settings
         return Misc::StringUtils::ciEqual(string, "true");
     }
 
-    osg::Vec2f Manager::getVector2(std::string_view setting, std::string_view category)
+    vsg::vec2 Manager::getVector2(std::string_view setting, std::string_view category)
     {
         const std::string& value = getString(setting, category);
 
@@ -298,7 +321,7 @@ namespace Settings
         throw std::runtime_error(std::string("Can't parse 2d vector: " + value));
     }
 
-    osg::Vec3f Manager::getVector3(std::string_view setting, std::string_view category)
+    vsg::vec3 Manager::getVector3(std::string_view setting, std::string_view category)
     {
         const std::string& value = getString(setting, category);
 
@@ -388,17 +411,17 @@ namespace Settings
         setString(setting, category, value ? "true" : "false");
     }
 
-    void Manager::setVector2(std::string_view setting, std::string_view category, const osg::Vec2f value)
+    void Manager::setVector2(std::string_view setting, std::string_view category, const vsg::vec2 value)
     {
         std::ostringstream stream;
-        stream << value.x() << " " << value.y();
+        stream << value.x << " " << value.y;
         setString(setting, category, stream.str());
     }
 
-    void Manager::setVector3(std::string_view setting, std::string_view category, const osg::Vec3f value)
+    void Manager::setVector3(std::string_view setting, std::string_view category, const vsg::vec3 value)
     {
         std::ostringstream stream;
-        stream << value.x() << ' ' << value.y() << ' ' << value.z();
+        stream << value.x << ' ' << value.y << ' ' << value.z;
         setString(setting, category, stream.str());
     }
 
@@ -468,12 +491,12 @@ namespace Settings
         setBool(setting, category, value);
     }
 
-    void Manager::set(std::string_view setting, std::string_view category, const osg::Vec2f& value)
+    void Manager::set(std::string_view setting, std::string_view category, const vsg::vec2& value)
     {
         setVector2(setting, category, value);
     }
 
-    void Manager::set(std::string_view setting, std::string_view category, const osg::Vec3f& value)
+    void Manager::set(std::string_view setting, std::string_view category, const vsg::vec3& value)
     {
         setVector3(setting, category, value);
     }

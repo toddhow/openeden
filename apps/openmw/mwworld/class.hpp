@@ -6,7 +6,9 @@
 #include <string>
 #include <vector>
 
-#include <osg/Vec4f>
+#include <components/misc/vsgmath.hpp>
+
+#include <vsg/maths/vec4.h>
 
 #include "doorstate.hpp"
 #include "ptr.hpp"
@@ -17,11 +19,6 @@
 #include <components/esm/refid.hpp>
 #include <components/vfs/pathutil.hpp>
 
-namespace osg
-{
-    class Quat;
-}
-
 namespace ESM
 {
     struct ObjectState;
@@ -29,7 +26,7 @@ namespace ESM
 
 namespace MWRender
 {
-    class RenderingInterface;
+    struct RenderingInterface;
 }
 
 namespace MWPhysics
@@ -88,10 +85,10 @@ namespace MWWorld
 
         virtual void insertObjectRendering(
             const Ptr& ptr, const std::string& mesh, MWRender::RenderingInterface& renderingInterface) const;
-        virtual void insertObject(const Ptr& ptr, const std::string& mesh, const osg::Quat& rotation,
+        virtual void insertObject(const Ptr& ptr, const std::string& mesh, const vsg::dquat& rotation,
             MWPhysics::PhysicsSystem& physics) const;
         ///< Add reference into a cell for rendering (default implementation: don't render anything).
-        virtual void insertObjectPhysics(const Ptr& ptr, const std::string& mesh, const osg::Quat& rotation,
+        virtual void insertObjectPhysics(const Ptr& ptr, const std::string& mesh, const vsg::dquat& rotation,
             MWPhysics::PhysicsSystem& physics) const;
 
         virtual std::string_view getName(const ConstPtr& ptr) const = 0;
@@ -133,13 +130,13 @@ namespace MWWorld
         ///< Return item max health or throw an exception, if class does not have item health
         /// (default implementation: throw an exception)
 
-        virtual bool evaluateHit(const Ptr& ptr, Ptr& victim, osg::Vec3f& hitPosition) const;
+        virtual bool evaluateHit(const Ptr& ptr, Ptr& victim, vsg::vec3& hitPosition) const;
         ///< Evaluate the victim of a melee hit produced by ptr in the current circumstances and return dice roll
         ///< success.
         /// (default implementation: throw an exception)
 
         virtual void hit(const Ptr& ptr, float attackStrength, int type = -1, const Ptr& victim = Ptr(),
-            const osg::Vec3f& hitPosition = osg::Vec3f(), bool success = false) const;
+            const vsg::vec3& hitPosition = vsg::vec3(), bool success = false) const;
         ///< Execute a melee hit on the victim at hitPosition, using the current weapon. If the hit was successful,
         ///< apply damage and process corresponding events.
         /// \param attackStrength how long the attack was charged for, a value in 0-1 range.
@@ -202,7 +199,7 @@ namespace MWWorld
         virtual MWMechanics::Movement& getMovementSettings(const Ptr& ptr) const;
         ///< Return desired movement.
 
-        virtual osg::Vec3f getRotationVector(const Ptr& ptr) const;
+        virtual vsg::vec3 getRotationVector(const Ptr& ptr) const;
         ///< Return desired rotations, as euler angles. Sets getMovementSettings(ptr).mRotation to zero.
 
         virtual std::pair<std::vector<int>, bool> getEquipmentSlots(const ConstPtr& ptr) const;
@@ -270,7 +267,7 @@ namespace MWWorld
         virtual int getEnchantmentPoints(const MWWorld::ConstPtr& ptr) const;
         ///< @return the number of enchantment points available for possible enchanting
 
-        virtual void adjustScale(const MWWorld::ConstPtr& ptr, osg::Vec3f& scale, bool rendering) const;
+        virtual void adjustScale(const MWWorld::ConstPtr& ptr, vsg::vec3& scale, bool rendering) const;
         /// @param rendering Indicates if the scale to adjust is for the rendering mesh, or for the collision mesh
 
         virtual bool canSell(const MWWorld::ConstPtr& item, int npcServices) const;
@@ -377,7 +374,7 @@ namespace MWWorld
         virtual float getSkillAdjustedArmorRating(
             const MWWorld::ConstPtr& armor, const MWWorld::Ptr& actor, bool useLuaInterfaceIfAvailable = false) const;
 
-        virtual osg::Vec4f getEnchantmentColor(const MWWorld::ConstPtr& item) const;
+        virtual vsg::vec4 getEnchantmentColor(const MWWorld::ConstPtr& item) const;
 
         virtual void setBaseAISetting(const ESM::RefId& id, MWMechanics::AiSetting setting, int value) const;
 

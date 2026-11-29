@@ -5,14 +5,15 @@
 #include <map>
 #include <set>
 
-#include <osg/Stats>
-
 #include <components/lua/inputactions.hpp>
 #include <components/lua/luastate.hpp>
 #include <components/lua/scripttracker.hpp>
 #include <components/lua/storage.hpp>
 #include <components/lua_ui/resources.hpp>
 #include <components/misc/color.hpp>
+#include <components/render/renderoverlay.hpp>
+#include <components/ui/commandqueue.hpp>
+#include <components/ui_lua/backendpackage.hpp>
 
 #include "../mwbase/luamanager.hpp"
 #include "../mwbase/windowmanager.hpp"
@@ -26,6 +27,15 @@
 #include "object.hpp"
 #include "objectlists.hpp"
 
+//;
+namespace MWRender
+{
+    class RenderManager;
+}
+namespace openeden::extension
+{
+    class BindingsStore;
+}
 namespace MWLua
 {
     // \brief LuaManager is the central interface through which the engine invokes lua scripts.
@@ -41,7 +51,20 @@ namespace MWLua
         LuaManager(LuaManager&&) = delete;
         ~LuaManager();
 
-        // Called by engine.cpp as part of content file loading
+        /// The namespaces the game pack declared (task 0097). Call before init(); the packages are built in
+        /// initPostLoad. Null (the default) adds none. The store must outlive this manager.
+        void setPackBindings(openeden::extension::BindingsStore* store) { mPackBindings = store; }
+
+        /// The queue of the new UI system's overlay (task 0162): with one, player and menu scripts get the package
+        /// `openeden.uibackend` that the Lua library `openeden.ui` uses. Call before init(). Null (the default, and
+        /// whenever `[GUI] rmlui` is off) adds nothing.
+        void setUiQueue(std::shared_ptr<Ui::CommandQueue> queue) { mUiQueue = std::move(queue); }
+
+        /// Task 0402: the rendering settings overlay's model; gives player scripts the package
+        /// `openeden.renderoverlay`. Call before init(). Null (the default): no such package.
+        void setRenderOverlay(std::shared_ptr<Render::Overlay::Model> model) { mRenderOverlay = std::move(model); }
+
+        void init(MWRender::RenderManager* renderManager);
         void initPreLoad();
         void contentFilesLoaded() override;
         void initPostLoad();
@@ -58,13 +81,13 @@ namespace MWLua
         // that affect the scene graph is forbidden. Such modifications must
         // be queued for execution in synchronizedUpdate().
         // The parallelism can be turned off in the settings.
-        void update();
+        void update(float dt);
 
         // \brief Executes latency-critical and scene graph related Lua logic.
         //
         // Called by engine.cpp from the main thread between InputManager and MechanicsManager updates.
         // Can use the scene graph and applies the actions queued during update()
-        void synchronizedUpdate();
+        void synchronizedUpdate(float dt);
 
         // Normally it is called by `synchronizedUpdate` every frame.
         // Additionally must be called before making a save to ensure that there are no pending delayed
@@ -80,6 +103,8 @@ namespace MWLua
         void objectAddedToScene(const MWWorld::Ptr& ptr) override;
         void objectRemovedFromScene(const MWWorld::Ptr& ptr) override;
         void inputEvent(const InputEvent& event) override;
+        void sendExtensionEvent(std::string eventName, const std::vector<ExtensionEventField>& fields) override;
+
         void itemConsumed(const MWWorld::Ptr& consumable, const MWWorld::Ptr& actor) override
         {
             mEngineEvents.addToQueue(EngineEvents::OnConsume{ getId(actor), getId(consumable) });
@@ -90,10 +115,9 @@ namespace MWLua
         }
         void useItem(const MWWorld::Ptr& object, const MWWorld::Ptr& actor, bool force) override;
         void animationTextKey(const MWWorld::Ptr& actor, const std::string& key) override;
-        void playAnimation(const MWWorld::Ptr& actor, const std::string& groupname,
-            const MWRender::AnimPriority& priority, int blendMask, bool autodisable, float speedmult,
-            std::string_view start, std::string_view stop, float startpoint, uint32_t loops,
-            bool loopfallback) override;
+        void playAnimation(const MWWorld::Ptr& actor, const std::string& groupname, const MWAnim::Priority& priority,
+            int blendMask, bool autodisable, float speedmult, std::string_view start, std::string_view stop,
+            float startpoint, uint32_t loops, bool loopfallback) override;
         void animationEnded(const MWWorld::Ptr& actor, std::string_view groupname, float time, float completion,
             std::string_view startKey, std::string_view stopKey) override;
         void skillUse(const MWWorld::Ptr& actor, ESM::RefId skillId, int useType, float scale) override;
@@ -101,7 +125,7 @@ namespace MWLua
         void jailTimeServed(const MWWorld::Ptr& actor, int days) override;
         void onHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, const MWWorld::Ptr& weapon,
             const MWWorld::Ptr& ammo, int attackType, float attackStrength, float damage, bool isHealth,
-            const osg::Vec3f& hitPos, bool successful, MWMechanics::DamageSourceType sourceType) override;
+            const vsg::vec3& hitPos, bool successful, MWMechanics::DamageSourceType sourceType) override;
         void exteriorCreated(MWWorld::CellStore& cell) override
         {
             mEngineEvents.addToQueue(EngineEvents::OnNewExterior{ cell });
@@ -172,7 +196,6 @@ namespace MWLua
 
         bool isProcessingInputEvents() const { return mProcessingInputEvents; }
 
-        void reportStats(unsigned int frameNumber, osg::Stats& stats) const;
         std::string formatResourceUsageStats() const override;
 
         LuaUtil::InputAction::Registry& inputActions() { return mInputActions; }
@@ -188,6 +211,7 @@ namespace MWLua
         LocalScripts* createLocalScripts(const MWWorld::Ptr& ptr,
             std::optional<LuaUtil::ScriptIdsWithInitializationData> autoStartConf = std::nullopt);
         void reloadAllScriptsImpl();
+        void runUiUpdaters(); // task 0164
         void synchronizedUpdateUnsafe();
 
         bool mInitialized = false;
@@ -211,6 +235,7 @@ namespace MWLua
         ObjectLists mObjectLists;
 
         MWWorld::Ptr mPlayer;
+        MWRender::RenderManager* mRenderManager = nullptr;
 
         LuaEvents mLuaEvents{ mGlobalScripts, mMenuScripts };
         EngineEvents mEngineEvents{ mGlobalScripts };
@@ -256,6 +281,14 @@ namespace MWLua
         LuaUtil::InputTrigger::Registry mInputTriggers;
 
         LuaUtil::ScriptTracker mScriptTracker;
+
+        openeden::extension::BindingsStore* mPackBindings = nullptr; // not owned (task 0097)
+        std::shared_ptr<Ui::CommandQueue> mUiQueue; // task 0162
+        std::shared_ptr<Render::Overlay::Model> mRenderOverlay; // task 0402
+        // Task 0164: the per-frame `ui.update()` of every script that required `openeden.ui`. Player scripts go away
+        // with the game (`clear`), menu scripts only when all scripts are reloaded.
+        std::shared_ptr<UiLua::UpdateRegistry> mUiPlayerUpdates;
+        std::shared_ptr<UiLua::UpdateRegistry> mUiMenuUpdates;
     };
 
 }

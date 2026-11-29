@@ -4,24 +4,18 @@
 #include <map>
 #include <mutex>
 
-#include <osg/Referenced>
-#include <osg/ref_ptr>
+#include <vsg/core/Object.h>
+#include <vsg/core/ref_ptr.h>
 
 #include <components/vfs/pathutil.hpp>
 
 #include "cachestats.hpp"
 
-namespace osg
-{
-    class Object;
-    class State;
-}
-
 namespace Resource
 {
 
     /// @brief Cache for "non reusable" objects.
-    class MultiObjectCache : public osg::Referenced
+    class MultiObjectCache : public vsg::Object
     {
     public:
         void removeUnreferencedObjectsInCache();
@@ -29,18 +23,15 @@ namespace Resource
         /** Remove all objects from the cache. */
         void clear();
 
-        void addEntryToObjectCache(VFS::Path::NormalizedView filename, osg::Object* object);
+        void addEntryToObjectCache(VFS::Path::NormalizedView filename, vsg::Object* object);
 
         /** Take an Object from cache. Return nullptr if no object found. */
-        osg::ref_ptr<osg::Object> takeFromObjectCache(VFS::Path::NormalizedView fileName);
-
-        /** call releaseGLObjects on all objects attached to the object cache.*/
-        void releaseGLObjects(osg::State* state);
+        vsg::ref_ptr<vsg::Object> takeFromObjectCache(VFS::Path::NormalizedView fileName);
 
         CacheStats getStats() const;
 
     protected:
-        typedef std::multimap<VFS::Path::Normalized, osg::ref_ptr<osg::Object>, std::less<>> ObjectCacheMap;
+        typedef std::multimap<VFS::Path::Normalized, vsg::ref_ptr<vsg::Object>, std::less<>> ObjectCacheMap;
 
         ObjectCacheMap _objectCache;
         mutable std::mutex _objectCacheMutex;

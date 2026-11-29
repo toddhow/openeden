@@ -1,14 +1,13 @@
 #include "multiobjectcache.hpp"
 
+#include <iostream>
 #include <vector>
-
-#include <osg/Object>
 
 namespace Resource
 {
     void MultiObjectCache::removeUnreferencedObjectsInCache()
     {
-        std::vector<osg::ref_ptr<osg::Object>> objectsToRemove;
+        std::vector<vsg::ref_ptr<vsg::Object>> objectsToRemove;
         {
             std::lock_guard<std::mutex> lock(_objectCacheMutex);
 
@@ -39,42 +38,31 @@ namespace Resource
         _objectCache.clear();
     }
 
-    void MultiObjectCache::addEntryToObjectCache(VFS::Path::NormalizedView filename, osg::Object* object)
+    void MultiObjectCache::addEntryToObjectCache(VFS::Path::NormalizedView filename, vsg::Object* object)
     {
         if (!object)
         {
-            OSG_ALWAYS << " trying to add NULL object to cache for " << filename << std::endl;
+            std::cerr << " trying to add NULL object to cache for " << filename << std::endl;
             return;
         }
         std::lock_guard<std::mutex> lock(_objectCacheMutex);
         _objectCache.emplace(filename, object);
     }
 
-    osg::ref_ptr<osg::Object> MultiObjectCache::takeFromObjectCache(VFS::Path::NormalizedView fileName)
+    vsg::ref_ptr<vsg::Object> MultiObjectCache::takeFromObjectCache(VFS::Path::NormalizedView fileName)
     {
         std::lock_guard<std::mutex> lock(_objectCacheMutex);
         ++mGet;
         const auto it = _objectCache.find(fileName);
         if (it != _objectCache.end())
         {
-            osg::ref_ptr<osg::Object> object = std::move(it->second);
+            vsg::ref_ptr<vsg::Object> object = std::move(it->second);
             _objectCache.erase(it);
             ++mHit;
             return object;
         }
 
         return nullptr;
-    }
-
-    void MultiObjectCache::releaseGLObjects(osg::State* state)
-    {
-        std::lock_guard<std::mutex> lock(_objectCacheMutex);
-
-        for (ObjectCacheMap::iterator itr = _objectCache.begin(); itr != _objectCache.end(); ++itr)
-        {
-            osg::Object* object = itr->second.get();
-            object->releaseGLObjects(state);
-        }
     }
 
     CacheStats MultiObjectCache::getStats() const

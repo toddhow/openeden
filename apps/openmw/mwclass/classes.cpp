@@ -1,5 +1,7 @@
 #include "classes.hpp"
 
+#include <stdexcept>
+
 #include <components/esm4/loadacti.hpp>
 #include <components/esm4/loadalch.hpp>
 #include <components/esm4/loadammo.hpp>
@@ -23,57 +25,36 @@
 #include <components/esm4/loadtree.hpp>
 #include <components/esm4/loadweap.hpp>
 
-#include "activator.hpp"
-#include "apparatus.hpp"
-#include "armor.hpp"
-#include "bodypart.hpp"
-#include "book.hpp"
-#include "clothing.hpp"
-#include "container.hpp"
-#include "creature.hpp"
-#include "creaturelevlist.hpp"
-#include "door.hpp"
-#include "ingredient.hpp"
-#include "itemlevlist.hpp"
-#include "light.hpp"
-#include "lockpick.hpp"
-#include "misc.hpp"
-#include "npc.hpp"
-#include "potion.hpp"
-#include "probe.hpp"
-#include "repair.hpp"
-#include "static.hpp"
-#include "weapon.hpp"
-
 #include "esm4base.hpp"
 #include "esm4npc.hpp"
 #include "light4.hpp"
+#include "neutral.hpp"
 
 namespace MWClass
 {
+    namespace
+    {
+        ClassRegistrar& registrar()
+        {
+            static ClassRegistrar fn = nullptr;
+            return fn;
+        }
+    }
+
+    void installClassRegistrar(ClassRegistrar fn)
+    {
+        registrar() = fn;
+    }
+
     void registerClasses()
     {
-        Activator::registerSelf();
-        Creature::registerSelf();
-        Npc::registerSelf();
-        Weapon::registerSelf();
-        Armor::registerSelf();
-        Potion::registerSelf();
-        Apparatus::registerSelf();
-        Book::registerSelf();
-        Clothing::registerSelf();
-        Container::registerSelf();
-        Door::registerSelf();
-        Ingredient::registerSelf();
-        CreatureLevList::registerSelf();
-        ItemLevList::registerSelf();
-        Light::registerSelf();
-        Lockpick::registerSelf();
-        Miscellaneous::registerSelf();
-        Probe::registerSelf();
-        Repair::registerSelf();
-        Static::registerSelf();
-        BodyPart::registerSelf();
+        // The classes of the game pack (task 0098 move 8): the world objects, items and actors of the installed game.
+        if (registrar() == nullptr)
+            throw std::runtime_error(
+                "No game pack provides the game's classes (world objects, items, actors): the "
+                "executable did not install them "
+                "(MWBase::RulesRegistry::install)");
+        registrar()();
 
         ESM4Named<ESM4::Activator>::registerSelf();
         ESM4Named<ESM4::Ammunition>::registerSelf();
@@ -97,5 +78,8 @@ namespace MWClass
         ESM4Named<ESM4::Terminal>::registerSelf();
         ESM4Tree::registerSelf();
         ESM4Named<ESM4::Weapon>::registerSelf();
+
+        // Task 0109 (neutral world, stage N3a-3): the one class of a game pack's neutral objects.
+        Neutral::registerSelf();
     }
 }

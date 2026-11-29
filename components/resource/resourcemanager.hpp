@@ -1,7 +1,7 @@
 #ifndef OPENMW_COMPONENTS_RESOURCE_MANAGER_H
 #define OPENMW_COMPONENTS_RESOURCE_MANAGER_H
 
-#include <osg/ref_ptr>
+#include <vsg/core/ref_ptr.h>
 
 #include <components/vfs/pathutil.hpp>
 
@@ -10,12 +10,6 @@
 namespace VFS
 {
     class Manager;
-}
-
-namespace osg
-{
-    class Stats;
-    class State;
 }
 
 namespace Resource
@@ -28,8 +22,6 @@ namespace Resource
         virtual void updateCache(double referenceTime) = 0;
         virtual void clearCache() = 0;
         virtual void setExpiryDelay(double expiryDelay) = 0;
-        virtual void reportStats(unsigned int frameNumber, osg::Stats* stats) const = 0;
-        virtual void releaseGLObjects(osg::State* state) = 0;
     };
 
     /// @brief Base class for managers that require a virtual file system and object cache.
@@ -62,13 +54,9 @@ namespace Resource
 
         const VFS::Manager* getVFS() const { return mVFS; }
 
-        void reportStats(unsigned int frameNumber, osg::Stats* stats) const override {}
-
-        void releaseGLObjects(osg::State* state) override { mCache->releaseGLObjects(state); }
-
     protected:
         const VFS::Manager* mVFS;
-        osg::ref_ptr<CacheType> mCache;
+        vsg::ref_ptr<CacheType> mCache;
         double mExpiryDelay;
     };
 

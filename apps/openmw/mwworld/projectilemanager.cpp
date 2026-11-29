@@ -1,11 +1,7 @@
 #include "projectilemanager.hpp"
 
-#include <iomanip>
 #include <memory>
 #include <optional>
-#include <sstream>
-
-#include <osg/PositionAttitudeTransform>
 
 #include <components/debug/debuglog.hpp>
 
@@ -23,14 +19,7 @@
 #include <components/misc/constants.hpp>
 #include <components/misc/convert.hpp>
 #include <components/misc/resourcehelpers.hpp>
-
-#include <components/resource/resourcesystem.hpp>
-#include <components/resource/scenemanager.hpp>
-
-#include <components/sceneutil/controller.hpp>
-#include <components/sceneutil/lightmanager.hpp>
-#include <components/sceneutil/nodecallback.hpp>
-#include <components/sceneutil/visitor.hpp>
+#include <components/vsgutil/convert.hpp>
 
 #include <components/settings/values.hpp>
 
@@ -42,7 +31,6 @@
 
 #include "../mwbase/environment.hpp"
 #include "../mwbase/soundmanager.hpp"
-#include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
 
 #include "../mwmechanics/actorutil.hpp"
@@ -50,10 +38,9 @@
 #include "../mwmechanics/creaturestats.hpp"
 #include "../mwmechanics/spellcasting.hpp"
 
-#include "../mwrender/animation.hpp"
-#include "../mwrender/renderingmanager.hpp"
-#include "../mwrender/util.hpp"
-#include "../mwrender/vismask.hpp"
+#include "../mwrender/env.hpp"
+#include "../mwrender/projectiles.hpp"
+#include "../mwrender/rendermanager.hpp"
 
 #include "../mwsound/sound.hpp"
 
@@ -136,179 +123,93 @@ namespace
         return projectileEffects;
     }
 
-    osg::Vec4 getMagicBoltLightDiffuseColor(const ESM::EffectList& effects)
+    vsg::vec3 getMagicBoltLightDiffuseColor(const ESM::EffectList& effects)
     {
         // Calculate combined light diffuse color from magical effects
-        osg::Vec4 lightDiffuseColor;
+        vsg::vec4 lightDiffuseColor = {};
         for (const ESM::IndexedENAMstruct& enam : effects.mList)
         {
             const ESM::MagicEffect* magicEffect
                 = MWBase::Environment::get().getESMStore()->get<ESM::MagicEffect>().find(enam.mData.mEffectID);
             lightDiffuseColor += magicEffect->getColor();
         }
-        size_t numberOfEffects = effects.mList.size();
-        lightDiffuseColor /= static_cast<float>(numberOfEffects);
-
-        return lightDiffuseColor;
+        const size_t numberOfEffects = effects.mList.size();
+        return vsgUtil::toVec3(lightDiffuseColor) / static_cast<float>(numberOfEffects);
     }
 
-    osg::Quat lookAt(const osg::Vec3f& pos)
+    vsg::dquat lookAt(const vsg::vec3& pos)
     {
         // Rotate the forward vector towards the position (used for gravity-affected projectiles)
         // Can't use Quat::makeRotate as the shortest angle contains undesirable local roll
-        const float dist = pos.length();
+        const float dist = vsg::length(pos);
         if (dist < 1e-4f)
             return {};
 
-        const osg::Vec3f dir = pos / dist;
-        osg::Vec3f right = dir ^ osg::Z_AXIS;
-        if (right.normalize() < 1e-4f)
-            right = osg::X_AXIS;
+        const vsg::vec3 dir = Misc::VsgMath::divide(pos, dist);
+        vsg::vec3 right = vsg::cross(dir, vsg::vec3(0, 0, 1));
+        if (Misc::VsgMath::normalizeInPlace(right) < 1e-4f)
+            right = vsg::vec3(1, 0, 0);
 
-        const osg::Vec3f up = right ^ dir;
+        const vsg::vec3 up = vsg::cross(right, dir);
 
-        osg::Matrixf mat(right.x(), right.y(), right.z(), 0.f, dir.x(), dir.y(), dir.z(), 0.f, up.x(), up.y(), up.z(),
-            0.f, 0.f, 0.f, 0.f, 1.f);
+        vsg::mat4 mat(
+            right.x, right.y, right.z, 0.f, dir.x, dir.y, dir.z, 0.f, up.x, up.y, up.z, 0.f, 0.f, 0.f, 0.f, 1.f);
 
-        osg::Quat orient;
-        orient.set(mat);
-        return orient;
+        return Misc::VsgMath::rotationOf(mat);
     }
 }
 
 namespace MWWorld
 {
 
-    ProjectileManager::ProjectileManager(osg::Group* parent, Resource::ResourceSystem* resourceSystem,
-        MWRender::RenderingManager* rendering, MWPhysics::PhysicsSystem* physics)
-        : mParent(parent)
-        , mResourceSystem(resourceSystem)
-        , mRendering(rendering)
+    ProjectileManager::ProjectileManager(MWRender::RenderManager* rendering, MWPhysics::PhysicsSystem* physics)
+        : mRender(rendering)
         , mPhysics(physics)
         , mCleanupTimer(0.0f)
     {
     }
 
-    /// Rotates an osg::PositionAttitudeTransform over time.
-    class RotateCallback : public SceneUtil::NodeCallback<RotateCallback, osg::PositionAttitudeTransform*>
+    void ProjectileManager::createModel(State& state, const std::string& model, const vsg::vec3& pos,
+        const vsg::quat& orient, bool rotate, std::optional<vsg::vec3> lightDiffuseColor,
+        std::optional<vsg::vec4> glowColor, std::string texture)
     {
-    public:
-        RotateCallback(const osg::Vec3f& axis = osg::Vec3f(0, -1, 0), float rotateSpeed = osg::PI * 2)
-            : mAxis(axis)
-            , mRotateSpeed(rotateSpeed)
-        {
-        }
 
-        void operator()(osg::PositionAttitudeTransform* node, osg::NodeVisitor* nv)
-        {
-            double time = nv->getFrameStamp()->getSimulationTime();
-
-            osg::Quat orient = osg::Quat(time * mRotateSpeed, mAxis);
-            node->setAttitude(orient);
-
-            traverse(node, nv);
-        }
-
-    private:
-        osg::Vec3f mAxis;
-        float mRotateSpeed;
-    };
-
-    void ProjectileManager::createModel(State& state, VFS::Path::NormalizedView model, const osg::Vec3f& pos,
-        const osg::Quat& orient, bool rotate, bool createLight, osg::Vec4 lightDiffuseColor, const std::string& texture)
-    {
-        state.mNode = new osg::PositionAttitudeTransform;
-        state.mNode->setNodeMask(MWRender::Mask_Effect);
-        state.mNode->setPosition(pos);
-        state.mNode->setAttitude(orient);
-
-        osg::Group* attachTo = state.mNode;
-
-        if (rotate)
-        {
-            osg::ref_ptr<osg::PositionAttitudeTransform> rotateNode(new osg::PositionAttitudeTransform);
-            rotateNode->addUpdateCallback(new RotateCallback());
-            state.mNode->addChild(rotateNode);
-            attachTo = rotateNode;
-        }
-
-        osg::ref_ptr<osg::Node> projectile = mResourceSystem->getSceneManager()->getInstance(model, attachTo);
-
+        std::vector<std::string> additionalModels;
         if (state.mIdMagic.size() > 1)
         {
             for (size_t iter = 1; iter != state.mIdMagic.size(); ++iter)
             {
-                std::ostringstream nodeName;
-                nodeName << "Dummy" << std::setw(2) << std::setfill('0') << iter;
-                const ESM::Weapon* weapon
-                    = MWBase::Environment::get().getESMStore()->get<ESM::Weapon>().find(state.mIdMagic.at(iter));
-                std::string nameToFind = nodeName.str();
-                SceneUtil::FindByNameVisitor findVisitor(nameToFind);
-                attachTo->accept(findVisitor);
-                if (findVisitor.mFoundNode)
-                    mResourceSystem->getSceneManager()->getInstance(
-                        Misc::ResourceHelpers::correctMeshPath(VFS::Path::Normalized(weapon->mModel)),
-                        findVisitor.mFoundNode);
+                const ESM::Weapon* weapon = MWBase::Environment::get().getWorld()->getStore().get<ESM::Weapon>().find(
+                    state.mIdMagic.at(iter));
+                additionalModels.push_back(weapon->mModel);
             }
         }
 
-        if (createLight)
-        {
-            osg::ref_ptr<osg::Light> projectileLight(new osg::Light);
-            projectileLight->setAmbient(osg::Vec4(1.0f, 1.0f, 1.0f, 1.0f));
-            projectileLight->setDiffuse(lightDiffuseColor);
-            projectileLight->setSpecular(osg::Vec4(0.0f, 0.0f, 0.0f, 0.0f));
-            projectileLight->setConstantAttenuation(0.f);
-            projectileLight->setLinearAttenuation(0.1f);
-            projectileLight->setQuadraticAttenuation(0.f);
-            projectileLight->setPosition(osg::Vec4(pos, 1.0));
-
-            SceneUtil::LightSource* projectileLightSource = new SceneUtil::LightSource;
-            projectileLightSource->setNodeMask(MWRender::Mask_Lighting);
-            projectileLightSource->setRadius(66.f);
-
-            state.mNode->addChild(projectileLightSource);
-            projectileLightSource->setLight(projectileLight);
-        }
-
-        state.mNode->addCullCallback(new SceneUtil::LightListCallback);
-
-        mParent->addChild(state.mNode);
-
-        state.mEffectAnimationTime = std::make_shared<MWRender::EffectAnimationTime>();
-
-        SceneUtil::AssignControllerSourcesVisitor assignVisitor(state.mEffectAnimationTime);
-        state.mNode->accept(assignVisitor);
-
-        MWRender::overrideFirstRootTexture(VFS::Path::toNormalized(texture), mResourceSystem, *projectile);
-    }
-
-    void ProjectileManager::update(State& state, float duration)
-    {
-        state.mEffectAnimationTime->addTime(duration);
+        state.handle = mRender->getProjectiles()->add(
+            model, pos, orient, rotate, lightDiffuseColor, glowColor, texture, additionalModels);
     }
 
     void ProjectileManager::launchMagicBolt(
-        const ESM::RefId& spellId, const Ptr& caster, const osg::Vec3f& fallbackDirection, ESM::RefNum item)
+        const ESM::RefId& spellId, const Ptr& caster, const vsg::vec3& fallbackDirection, ESM::RefNum item)
     {
-        osg::Vec3f pos = caster.getRefData().getPosition().asVec3();
+        vsg::vec3 pos = caster.getRefData().getPosition().asVec3();
         if (caster.getClass().isActor())
         {
             // Note: we ignore the collision box offset, this is required to make some flying creatures work as
             // intended.
-            pos.z() += mPhysics->getRenderingHalfExtents(caster).z() * 2 * Constants::TorsoHeight;
+            pos.z += mPhysics->getRenderingHalfExtents(caster).z * 2 * Constants::TorsoHeight;
         }
 
         // Actors can't cast target spells underwater
         if (caster.getClass().isActor() && MWBase::Environment::get().getWorld()->isUnderwater(caster.getCell(), pos))
             return;
 
-        osg::Quat orient;
+        vsg::dquat orient;
         if (caster.getClass().isActor())
-            orient = osg::Quat(caster.getRefData().getPosition().rot[0], osg::Vec3f(-1, 0, 0))
-                * osg::Quat(caster.getRefData().getPosition().rot[2], osg::Vec3f(0, 0, -1));
+            orient = Misc::VsgMath::makeRotateFromAxis(caster.getRefData().getPosition().rot[0], vsg::vec3(-1, 0, 0))
+                * Misc::VsgMath::makeRotateFromAxis(caster.getRefData().getPosition().rot[2], vsg::vec3(0, 0, -1));
         else
-            orient.makeRotate(osg::Vec3f(0, 1, 0), osg::Vec3f(fallbackDirection));
+            orient = Misc::VsgMath::makeRotate(vsg::vec3(0, 1, 0), vsg::vec3(fallbackDirection));
 
         MagicBoltState state;
         state.mSpellId = spellId;
@@ -326,7 +227,7 @@ namespace MWWorld
         if (state.mEffects.mList.empty())
             return;
 
-        if (!caster.getClass().isActor() && fallbackDirection.length2() <= 0)
+        if (!caster.getClass().isActor() && vsg::length2(fallbackDirection) <= 0)
         {
             Log(Debug::Warning) << "Unable to launch magic bolt (direction to target is empty)";
             return;
@@ -335,10 +236,10 @@ namespace MWWorld
         MWWorld::ManualRef ref(*MWBase::Environment::get().getESMStore(), state.mIdMagic.at(0));
         MWWorld::Ptr ptr = ref.getPtr();
 
-        osg::Vec4 lightDiffuseColor = getMagicBoltLightDiffuseColor(state.mEffects);
+        auto lightDiffuseColor = getMagicBoltLightDiffuseColor(state.mEffects);
 
         VFS::Path::Normalized model = ptr.getClass().getCorrectedModel(ptr);
-        createModel(state, model, pos, orient, true, true, lightDiffuseColor, texture);
+        createModel(state, model.value(), pos, vsg::quat(orient), true, lightDiffuseColor, {}, texture);
 
         MWBase::SoundManager* sndMgr = MWBase::Environment::get().getSoundManager();
         for (const auto& soundid : state.mSoundIds)
@@ -361,13 +262,13 @@ namespace MWWorld
         mMagicBolts.push_back(std::move(state));
     }
 
-    void ProjectileManager::launchProjectile(const Ptr& actor, const ConstPtr& projectile, const osg::Vec3f& pos,
-        const osg::Quat& orient, const Ptr& bow, float speed, float attackStrength)
+    void ProjectileManager::launchProjectile(const Ptr& actor, const ConstPtr& projectile, const vsg::vec3& pos,
+        const vsg::dquat& orient, const Ptr& bow, float speed, float attackStrength)
     {
         ProjectileState state;
         state.mCaster = actor.getCellRef().getRefNum();
         state.mBowId = bow.getCellRef().getRefId();
-        state.mVelocity = orient * osg::Vec3f(0, 1, 0) * speed;
+        state.mVelocity = vsg::quat(orient) * vsg::vec3(0, 1, 0) * speed;
         state.mIdArrow = projectile.getCellRef().getRefId();
         state.mCasterHandle = actor;
         state.mAttackStrength = attackStrength;
@@ -376,9 +277,7 @@ namespace MWWorld
         MWWorld::Ptr ptr = ref.getPtr();
 
         const VFS::Path::Normalized model = ptr.getClass().getCorrectedModel(ptr);
-        createModel(state, model, pos, orient, false, false, osg::Vec4(0, 0, 0, 0));
-        if (!ptr.getClass().getEnchantment(ptr).empty())
-            SceneUtil::addEnchantedGlow(state.mNode, mResourceSystem, ptr.getClass().getEnchantmentColor(ptr));
+        createModel(state, model.value(), pos, vsg::quat(orient), false, {}, MWRender::getGlowColor(ptr));
 
         state.mProjectileId = mPhysics->addProjectile(actor, pos, model, false);
         state.mToDelete = false;
@@ -425,8 +324,8 @@ namespace MWWorld
 
             auto isCleanable = [](const ProjectileManager::State& state) -> bool {
                 const float farawayThreshold = 72000.0f;
-                osg::Vec3 playerPos = MWMechanics::getPlayer().getRefData().getPosition().asVec3();
-                return (state.mNode->getPosition() - playerPos).length2() >= farawayThreshold * farawayThreshold;
+                vsg::vec3 playerPos = MWMechanics::getPlayer().getRefData().getPosition().asVec3();
+                return vsg::length2(state.handle->position - playerPos) >= farawayThreshold * farawayThreshold;
             };
 
             for (auto& projectileState : mProjectiles)
@@ -465,8 +364,8 @@ namespace MWWorld
                 }
             }
 
-            const auto& store = *MWBase::Environment::get().getESMStore();
-            osg::Quat orient = magicBoltState.mNode->getAttitude();
+            const auto& store = MWBase::Environment::get().getWorld()->getStore();
+            auto orient = magicBoltState.handle->attitude;
             static float fTargetSpellMaxSpeed
                 = store.get<ESM::GameSetting>().find("fTargetSpellMaxSpeed")->mValue.getFloat();
             float speed = fTargetSpellMaxSpeed * magicBoltState.mSpeed;
@@ -476,11 +375,8 @@ namespace MWWorld
                 const auto race = store.get<ESM::Race>().find(npc->mRace);
                 speed *= npc->isMale() ? race->mData.mMaleWeight : race->mData.mFemaleWeight;
             }
-            osg::Vec3f direction = orient * osg::Vec3f(0, 1, 0);
-            direction.normalize();
+            vsg::vec3 direction = vsg::normalize(orient * vsg::vec3(0, 1, 0));
             projectile->setVelocity(direction * speed);
-
-            update(magicBoltState, duration);
 
             for (const auto& sound : magicBoltState.mSounds)
             {
@@ -509,13 +405,11 @@ namespace MWWorld
             // gravity constant - must be way lower than the gravity affecting actors, since we're not
             // simulating aerodynamics at all
             projectileState.mVelocity
-                -= osg::Vec3f(0, 0, Constants::GravityConst * Constants::UnitsPerMeter * 0.1f) * duration;
+                -= vsg::vec3(0, 0, Constants::GravityConst * Constants::UnitsPerMeter * 0.1f) * duration;
 
             projectile->setVelocity(projectileState.mVelocity);
 
-            projectileState.mNode->setAttitude(lookAt(projectileState.mVelocity));
-
-            update(projectileState, duration);
+            projectileState.handle->attitude = vsg::quat(lookAt(projectileState.mVelocity));
 
             MWWorld::Ptr caster = projectileState.getCaster();
 
@@ -538,7 +432,7 @@ namespace MWWorld
             auto* projectile = mPhysics->getProjectile(projectileState.mProjectileId);
 
             const auto pos = projectile->getSimulationPosition();
-            projectileState.mNode->setPosition(pos);
+            projectileState.handle->position = pos;
 
             if (projectile->isActive())
                 continue;
@@ -561,10 +455,10 @@ namespace MWWorld
                     bow = *invIt;
             }
 
-            const auto hitPosition = Misc::Convert::toOsg(projectile->getHitPosition());
+            const auto hitPosition = projectile->getHitPosition();
 
             if (projectile->getHitWater())
-                mRendering->emitWaterRipple(hitPosition);
+                mRender->emitWaterRipple(pos);
 
             MWMechanics::projectileHit(
                 caster, target, bow, projectileRef.getPtr(), hitPosition, projectileState.mAttackStrength);
@@ -579,7 +473,7 @@ namespace MWWorld
             auto* projectile = mPhysics->getProjectile(magicBoltState.mProjectileId);
 
             const auto pos = projectile->getSimulationPosition();
-            magicBoltState.mNode->setPosition(pos);
+            magicBoltState.handle->position = pos;
             for (const auto& sound : magicBoltState.mSounds)
                 sound->setPosition(pos);
 
@@ -595,7 +489,7 @@ namespace MWWorld
             assert(target != caster);
 
             MWMechanics::CastSpell cast(caster, target);
-            cast.mHitPosition = !active ? Misc::Convert::makeOsgVec3f(projectile->getHitPosition()) : pos;
+            cast.mHitPosition = !active ? projectile->getHitPosition() : pos;
             cast.mId = magicBoltState.mSpellId;
             cast.mSourceName = magicBoltState.mSourceName;
             cast.mItem = magicBoltState.mItem;
@@ -635,14 +529,14 @@ namespace MWWorld
 
     void ProjectileManager::cleanupProjectile(ProjectileManager::ProjectileState& state)
     {
-        mParent->removeChild(state.mNode);
+        state.handle->remove = true;
         mPhysics->removeProjectile(state.mProjectileId);
         state.mToDelete = true;
     }
 
     void ProjectileManager::cleanupMagicBolt(ProjectileManager::MagicBoltState& state)
     {
-        mParent->removeChild(state.mNode);
+        state.handle->remove = true;
         mPhysics->removeProjectile(state.mProjectileId);
         state.mToDelete = true;
         for (size_t soundIter = 0; soundIter != state.mSounds.size(); soundIter++)
@@ -670,12 +564,12 @@ namespace MWWorld
 
             ESM::ProjectileState state;
             state.mId = projectile.mIdArrow;
-            state.mPosition = ESM::Vector3(osg::Vec3f(projectile.mNode->getPosition()));
-            state.mOrientation = ESM::Quaternion(osg::Quat(projectile.mNode->getAttitude()));
+            state.mPosition = ESM::Vector3(projectile.handle->position);
+            state.mOrientation = ESM::Quaternion(vsg::dquat(projectile.handle->attitude));
             state.mCaster = projectile.mCaster;
 
             state.mBowId = projectile.mBowId;
-            state.mVelocity = projectile.mVelocity;
+            state.mVelocity = vsg::vec3(projectile.mVelocity);
             state.mAttackStrength = projectile.mAttackStrength;
 
             state.save(writer);
@@ -689,8 +583,8 @@ namespace MWWorld
 
             ESM::MagicBoltState state;
             state.mId = bolt.mIdMagic.at(0);
-            state.mPosition = ESM::Vector3(osg::Vec3f(bolt.mNode->getPosition()));
-            state.mOrientation = ESM::Quaternion(osg::Quat(bolt.mNode->getAttitude()));
+            state.mPosition = ESM::Vector3(bolt.handle->position);
+            state.mOrientation = ESM::Quaternion(vsg::dquat(bolt.handle->attitude));
             state.mCaster = bolt.mCaster;
             state.mItem = bolt.mItem;
             state.mSpellId = bolt.mSpellId;
@@ -712,12 +606,13 @@ namespace MWWorld
             ProjectileState state;
             state.mCaster = esm.mCaster;
             state.mBowId = esm.mBowId;
-            state.mVelocity = esm.mVelocity;
+            state.mVelocity = vsg::vec3(esm.mVelocity);
             state.mIdArrow = esm.mId;
             state.mAttackStrength = esm.mAttackStrength;
             state.mToDelete = false;
 
             VFS::Path::Normalized model;
+            std::optional<vsg::vec4> glowColor;
             try
             {
                 MWWorld::ManualRef ref(*MWBase::Environment::get().getESMStore(), esm.mId);
@@ -725,7 +620,8 @@ namespace MWWorld
                 model = ptr.getClass().getCorrectedModel(ptr);
 
                 state.mProjectileId
-                    = mPhysics->addProjectile(state.getCaster(), osg::Vec3f(esm.mPosition), model, false);
+                    = mPhysics->addProjectile(state.getCaster(), vsg::vec3(vsg::vec3(esm.mPosition)), model, false);
+                glowColor = MWRender::getGlowColor(ptr);
             }
             catch (const std::exception& e)
             {
@@ -734,8 +630,8 @@ namespace MWWorld
                 return true;
             }
 
-            createModel(state, model, osg::Vec3f(esm.mPosition), osg::Quat(esm.mOrientation), false, false,
-                osg::Vec4(0, 0, 0, 0));
+            createModel(state, model.value(), vsg::vec3(esm.mPosition), vsg::quat(vsg::dquat(esm.mOrientation)), false,
+                {}, glowColor);
 
             mProjectiles.push_back(std::move(state));
             return true;
@@ -784,16 +680,17 @@ namespace MWWorld
                 return true;
             }
 
-            osg::Vec4 lightDiffuseColor = getMagicBoltLightDiffuseColor(state.mEffects);
-            createModel(state, model, osg::Vec3f(esm.mPosition), osg::Quat(esm.mOrientation), true, true,
-                lightDiffuseColor, texture);
-            state.mProjectileId = mPhysics->addProjectile(state.getCaster(), osg::Vec3f(esm.mPosition), model, true);
+            auto lightDiffuseColor = getMagicBoltLightDiffuseColor(state.mEffects);
+            createModel(state, model.value(), vsg::vec3(esm.mPosition), vsg::quat(vsg::dquat(esm.mOrientation)), true,
+                lightDiffuseColor, {}, texture);
+            state.mProjectileId
+                = mPhysics->addProjectile(state.getCaster(), vsg::vec3(vsg::vec3(esm.mPosition)), model, true);
 
             MWBase::SoundManager* sndMgr = MWBase::Environment::get().getSoundManager();
             for (const auto& soundid : state.mSoundIds)
             {
                 MWBase::Sound* sound = sndMgr->playSound3D(
-                    esm.mPosition, soundid, 1.0f, 1.0f, MWSound::Type::Sfx, MWSound::PlayMode::Loop);
+                    vsg::vec3(esm.mPosition), soundid, 1.0f, 1.0f, MWSound::Type::Sfx, MWSound::PlayMode::Loop);
                 if (sound)
                     state.mSounds.push_back(sound);
             }

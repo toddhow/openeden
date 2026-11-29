@@ -1,5 +1,6 @@
 #include "player.hpp"
 
+#include <cstdlib>
 #include <stdexcept>
 
 #include <components/debug/debuglog.hpp>
@@ -29,7 +30,7 @@
 #include "../mwmechanics/spellutil.hpp"
 
 #include "../mwrender/camera.hpp"
-#include "../mwrender/renderingmanager.hpp"
+#include "../mwrender/rendermanager.hpp"
 
 #include "cellstore.hpp"
 #include "class.hpp"
@@ -198,6 +199,22 @@ namespace MWWorld
 
         MWWorld::Ptr toActivate = MWBase::Environment::get().getWorld()->getFocusObject();
 
+        // Task 0150: a test aid that says where the activate key's path ends (OPENEDEN_ACTIVATE_TRACE=1).
+        static const bool trace = [] {
+            const char* text = std::getenv("OPENEDEN_ACTIVATE_TRACE");
+            return text != nullptr && *text != 0 && *text != '0';
+        }();
+        if (trace)
+        {
+            if (toActivate.isEmpty())
+                Log(Debug::Info) << "ACTKEY focus: nothing";
+            else
+                Log(Debug::Info) << "ACTKEY focus: " << toActivate.getCellRef().getRefId().toDebugString() << " name '"
+                                 << toActivate.getClass().getName(toActivate) << "' tooltip "
+                                 << toActivate.getClass().hasToolTip(toActivate) << " distance "
+                                 << MWBase::Environment::get().getWorld()->getDistanceToFocusObject();
+        }
+
         if (toActivate.isEmpty())
             return;
 
@@ -265,7 +282,7 @@ namespace MWWorld
         mCurrentCrimeId = -1;
         mPaidCrimeId = -1;
         mPreviousItems.clear();
-        mLastKnownExteriorPosition = osg::Vec3f(0, 0, 0);
+        mLastKnownExteriorPosition = vsg::vec3(0, 0, 0);
 
         mSaveSkills.fill(0.f);
         mSaveAttributes.fill(0.f);
@@ -290,9 +307,9 @@ namespace MWWorld
 
         player.mBirthsign = mSign;
 
-        player.mLastKnownExteriorPosition[0] = mLastKnownExteriorPosition.x();
-        player.mLastKnownExteriorPosition[1] = mLastKnownExteriorPosition.y();
-        player.mLastKnownExteriorPosition[2] = mLastKnownExteriorPosition.z();
+        player.mLastKnownExteriorPosition[0] = mLastKnownExteriorPosition.x;
+        player.mLastKnownExteriorPosition[1] = mLastKnownExteriorPosition.y;
+        player.mLastKnownExteriorPosition[2] = mLastKnownExteriorPosition.z;
 
         if (mMarkedCell)
         {
@@ -386,9 +403,9 @@ namespace MWWorld
 
             mSign = player.mBirthsign;
 
-            mLastKnownExteriorPosition.x() = player.mLastKnownExteriorPosition[0];
-            mLastKnownExteriorPosition.y() = player.mLastKnownExteriorPosition[1];
-            mLastKnownExteriorPosition.z() = player.mLastKnownExteriorPosition[2];
+            mLastKnownExteriorPosition.x = player.mLastKnownExteriorPosition[0];
+            mLastKnownExteriorPosition.y = player.mLastKnownExteriorPosition[1];
+            mLastKnownExteriorPosition.z = player.mLastKnownExteriorPosition[2];
 
             if (player.mHasMark)
             {
@@ -456,11 +473,10 @@ namespace MWWorld
         MWBase::Environment::get().getWindowManager()->updateSpellWindow();
     }
 
-    void Player::update()
+    void Player::update(MWRender::RenderManager& rendering)
     {
         auto player = getPlayer();
         const auto world = MWBase::Environment::get().getWorld();
-        const auto rendering = world->getRenderingManager();
         auto& store = world->getStore();
         auto& playerClass = player.getClass();
         const auto windowMgr = MWBase::Environment::get().getWindowManager();
@@ -477,12 +493,12 @@ namespace MWWorld
         {
             float werewolfFov = Fallback::Map::getFloat("General_Werewolf_FOV");
             if (werewolfFov != 0)
-                rendering->overrideFieldOfView(werewolfFov);
+                rendering.overrideFieldOfView(werewolfFov);
             windowMgr->setWerewolfOverlay(true);
         }
         else
         {
-            rendering->resetFieldOfView();
+            rendering.resetFieldOfView();
             windowMgr->setWerewolfOverlay(false);
         }
 
@@ -494,9 +510,9 @@ namespace MWWorld
         static const float i1stPersonSneakDelta
             = store.get<ESM::GameSetting>().find("i1stPersonSneakDelta")->mValue.getFloat();
         if (sneaking && !swimming && !flying)
-            rendering->getCamera()->setSneakOffset(i1stPersonSneakDelta);
+            rendering.getCamera()->setSneakOffset(i1stPersonSneakDelta);
         else
-            rendering->getCamera()->setSneakOffset(0.f);
+            rendering.getCamera()->setSneakOffset(0.f);
 
         int blind = 0;
         const auto& magicEffects = playerClass.getCreatureStats(player).getMagicEffects();
@@ -505,7 +521,7 @@ namespace MWWorld
         windowMgr->setBlindness(std::clamp(blind, 0, 100));
 
         int nightEye = static_cast<int>(magicEffects.getOrDefault(ESM::MagicEffect::NightEye).getMagnitude());
-        rendering->setNightEyeFactor(std::min(1.f, (nightEye / 100.f)));
+        rendering.setNightEyeFactor(std::min(1.f, (nightEye / 100.f)));
     }
 
 }

@@ -1,20 +1,19 @@
 #ifndef OPENMW_MWPHYSICS_HEIGHTFIELD_H
 #define OPENMW_MWPHYSICS_HEIGHTFIELD_H
 
-#include <osg/ref_ptr>
+#include <components/misc/vsgmath.hpp>
 
-#include <LinearMath/btScalar.h>
+#include <vsg/core/Object.h>
+#include <vsg/core/ref_ptr.h>
+#include <vsg/maths/vec3.h>
+
+#include <Jolt/Jolt.h>
+#include <Jolt/Physics/Body/BodyManager.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
+#include <Jolt/Physics/PhysicsSystem.h>
 
 #include <memory>
 #include <vector>
-
-class btCollisionObject;
-class btHeightfieldTerrainShape;
-
-namespace osg
-{
-    class Object;
-}
 
 namespace MWPhysics
 {
@@ -24,20 +23,16 @@ namespace MWPhysics
     {
     public:
         HeightField(const float* heights, int x, int y, int size, int verts, float minH, float maxH,
-            const osg::Object* holdObject, PhysicsTaskScheduler* scheduler);
+            const vsg::Object* holdObject, PhysicsTaskScheduler* scheduler);
         ~HeightField();
 
-        btCollisionObject* getCollisionObject();
-        const btCollisionObject* getCollisionObject() const;
-        const btHeightfieldTerrainShape* getShape() const;
+        const vsg::vec3& getOrigin() const { return mWorldOrigin; }
 
     private:
-        std::unique_ptr<btHeightfieldTerrainShape> mShape;
-        std::unique_ptr<btCollisionObject> mCollisionObject;
-        osg::ref_ptr<const osg::Object> mHoldObject;
-#if BT_BULLET_VERSION < 310
-        std::vector<btScalar> mHeights;
-#endif
+        JPH::Body* mPhysicsBody; // NOTE: memory is managed by Jolt!
+        JPH::ShapeRefC mShapeReference;
+        vsg::vec3 mWorldOrigin;
+        vsg::ref_ptr<const vsg::Object> mHoldObject;
 
         PhysicsTaskScheduler* mTaskScheduler;
 

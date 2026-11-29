@@ -7,6 +7,7 @@
 #include <components/misc/resourcehelpers.hpp>
 #include <components/misc/rng.hpp>
 #include <components/misc/strings/format.hpp>
+#include <components/mwanimation/object.hpp>
 
 #include "../mwbase/environment.hpp"
 #include "../mwbase/mechanicsmanager.hpp"
@@ -18,7 +19,8 @@
 #include "../mwworld/containerstore.hpp"
 #include "../mwworld/esmstore.hpp"
 
-#include "../mwrender/animation.hpp"
+#include "../mwrender/effect.hpp"
+#include "../mwrender/spellcastglow.hpp"
 
 #include "actorutil.hpp"
 #include "creaturestats.hpp"
@@ -126,16 +128,16 @@ namespace MWMechanics
 
     void CastSpell::launchMagicBolt() const
     {
-        osg::Vec3f fallbackDirection(0, 1, 0);
-        osg::Vec3f offset(0, 0, 0);
+        vsg::vec3 fallbackDirection(0, 1, 0);
+        vsg::vec3 offset(0, 0, 0);
         if (!mTarget.isEmpty() && mTarget.getClass().isActor())
-            offset.z() = MWBase::Environment::get().getWorld()->getHalfExtents(mTarget).z();
+            offset.z = MWBase::Environment::get().getWorld()->getHalfExtents(mTarget).z;
 
         // Fall back to a "caster to target" direction if we have no other means of determining it
         // (e.g. when cast by a non-actor)
         if (!mTarget.isEmpty())
-            fallbackDirection = (mTarget.getRefData().getPosition().asVec3() + offset)
-                - (mCaster.getRefData().getPosition().asVec3());
+            fallbackDirection = (vsg::vec3(mTarget.getRefData().getPosition().asVec3()) + offset)
+                - (vsg::vec3(mCaster.getRefData().getPosition().asVec3()));
 
         MWBase::Environment::get().getWorld()->launchMagicBolt(mId, mCaster, fallbackDirection, mItem);
     }
@@ -506,44 +508,44 @@ namespace MWMechanics
             if (std::find(addedEffects.begin(), addedEffects.end(), castStaticModel) != addedEffects.end())
                 continue;
 
-            MWRender::Animation* animation = MWBase::Environment::get().getWorld()->getAnimation(mCaster);
+            MWAnim::Object* animation = MWBase::Environment::get().getWorld()->getAnimation(mCaster);
             if (animation)
             {
-                animation->addEffect(
-                    castStaticModel.value(), effect->mId.getRefIdString(), false, {}, effect->mParticle);
+                MWRender::addEffectModel(
+                    mCaster, castStaticModel.value(), effect->mId.getRefIdString(), false, {}, effect->mParticle);
             }
             else
             {
                 // If the caster has no animation, add the effect directly to the effectManager
                 // We must scale and position it manually
                 float scale = mCaster.getCellRef().getScale();
-                osg::Vec3f pos(mCaster.getRefData().getPosition().asVec3());
+                vsg::vec3 pos(mCaster.getRefData().getPosition().asVec3());
                 if (!mCaster.getClass().isNpc())
                 {
-                    osg::Vec3f bounds(MWBase::Environment::get().getWorld()->getHalfExtents(mCaster) * 2.f);
-                    scale *= std::max({ bounds.x(), bounds.y(), bounds.z() / 2.f }) / 64.f;
+                    vsg::vec3 bounds(MWBase::Environment::get().getWorld()->getHalfExtents(mCaster) * 2.f);
+                    scale *= std::max({ bounds.x, bounds.y, bounds.z / 2.f }) / 64.f;
                     float offset = 0.f;
-                    if (bounds.z() < 128.f)
-                        offset = bounds.z() - 128.f;
-                    else if (bounds.z() < bounds.x() + bounds.y())
-                        offset = 128.f - bounds.z();
+                    if (bounds.z < 128.f)
+                        offset = bounds.z - 128.f;
+                    else if (bounds.z < bounds.x + bounds.y)
+                        offset = 128.f - bounds.z;
                     if (MWBase::Environment::get().getWorld()->isFlying(mCaster))
                         offset /= 20.f;
-                    pos.z() += offset * scale;
+                    pos.z += offset * scale;
                 }
                 else
                 {
                     // Additionally use the NPC's height
-                    osg::Vec3f npcScaleVec(1.f, 1.f, 1.f);
+                    vsg::vec3 npcScaleVec(1.f, 1.f, 1.f);
                     mCaster.getClass().adjustScale(mCaster, npcScaleVec, true);
-                    scale *= npcScaleVec.z();
+                    scale *= npcScaleVec.z;
                 }
                 scale = std::max(scale, 1.f);
                 MWBase::Environment::get().getWorld()->spawnEffect(castStaticModel, effect->mParticle, pos, scale);
             }
 
             if (animation && !mCaster.getClass().isActor())
-                animation->addSpellCastGlow(effect->getColor());
+                MWRender::addSpellCastGlow(animation, *effect);
 
             addedEffects.push_back(std::move(castStaticModel));
 
@@ -577,7 +579,7 @@ namespace MWMechanics
             castStatic = store->get<ESM::Static>().find(ESM::RefId::stringRefId("VFX_DefaultHit"));
 
         bool loop = (magicEffect.mData.mFlags & ESM::MagicEffect::ContinuousVfx) != 0;
-        MWRender::Animation* anim = MWBase::Environment::get().getWorld()->getAnimation(target);
+        MWAnim::Object* anim = MWBase::Environment::get().getWorld()->getAnimation(target);
         if (anim && !castStatic->mModel.empty())
         {
             // Don't play particle VFX unless the effect is new or it should be looping.
@@ -585,8 +587,8 @@ namespace MWMechanics
             {
                 const VFS::Path::Normalized castStaticModel
                     = Misc::ResourceHelpers::correctMeshPath(VFS::Path::Normalized(castStatic->mModel));
-                anim->addEffect(
-                    castStaticModel.value(), magicEffect.mId.getRefIdString(), loop, {}, magicEffect.mParticle);
+                MWRender::addEffectModel(
+                    target, castStaticModel.value(), magicEffect.mId.getRefIdString(), loop, {}, magicEffect.mParticle);
             }
         }
     }

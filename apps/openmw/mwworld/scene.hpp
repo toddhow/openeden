@@ -1,27 +1,28 @@
 #ifndef GAME_MWWORLD_SCENE_H
 #define GAME_MWWORLD_SCENE_H
 
-#include <osg/Vec2i>
-#include <osg/Vec4i>
-#include <osg/ref_ptr>
+#include <components/misc/buildqueue.hpp>
+#include <components/misc/vsgmath.hpp>
+
+#include <vsg/maths/vec2.h>
+#include <vsg/maths/vec4.h>
 
 #include "positioncellgrid.hpp"
 #include "ptr.hpp"
 
+#include <cstdint>
+#include <map>
 #include <memory>
-#include <optional>
 #include <set>
 #include <vector>
 
-#include <components/esm/exteriorcelllocation.hpp>
+#include <components/esmbridge/exteriorcelllocation.hpp>
 #include <components/misc/constants.hpp>
 
-namespace osg
+namespace Terrain
 {
-    class Vec3f;
-    class Stats;
+    class Preload;
 }
-
 namespace ESM
 {
     struct Position;
@@ -32,31 +33,24 @@ namespace Files
     class Collections;
 }
 
-namespace Loading
-{
-    class Listener;
-}
-
 namespace DetourNavigator
 {
     struct Navigator;
     class UpdateGuard;
 }
 
+namespace MWState
+{
+    class Loading;
+}
 namespace MWRender
 {
-    class SkyManager;
-    class RenderingManager;
+    class RenderManager;
 }
 
 namespace MWPhysics
 {
     class PhysicsSystem;
-}
-
-namespace SceneUtil
-{
-    class WorkItem;
 }
 
 namespace MWWorld
@@ -75,25 +69,24 @@ namespace MWWorld
     class Scene
     {
     public:
+        /// Task 0080 (texture mips): drops the terrain views built ahead of the player (see
+        /// Terrain::Preload::releaseViews).
+        void releaseTerrainPreload();
+
         using CellStoreCollection = std::set<CellStore*, std::less<>>;
 
     private:
-        struct ChangeCellGridRequest
-        {
-            osg::Vec3f mPosition;
-            ESM::ExteriorCellLocation mCellIndex;
-            bool mChangeEvent;
-        };
-
         CellStore* mCurrentCell; // the cell the player is in
         CellStoreCollection mActiveCells;
         bool mCellChanged;
         bool mCellLoaded = false;
+        bool mCellGradePending = false; // task 0355 stage c: the pack could not name the cell's image space yet
         MWWorld::World& mWorld;
         MWPhysics::PhysicsSystem* mPhysics;
-        MWRender::RenderingManager& mRendering;
+        MWRender::RenderManager& mRendering;
         DetourNavigator::Navigator& mNavigator;
         std::unique_ptr<CellPreloader> mPreloader;
+        std::unique_ptr<Terrain::Preload> mTerrainPreloader;
         float mCellLoadingThreshold;
         float mPreloadDistance;
         bool mPreloadEnabled;
@@ -106,51 +99,74 @@ namespace MWWorld
 
         int mHalfGridSize = Constants::CellGridRadius;
 
-        osg::Vec3f mLastPlayerPos;
+        vsg::vec3 mLastPlayerPos;
 
         std::vector<ESM::RefNum> mPagedRefs;
 
-        std::vector<osg::ref_ptr<SceneUtil::WorkItem>> mWorkItems;
+        /// Task 0060: where the player is and how near the cell is, for a cell whose objects are built over several
+        /// frames instead of inside the load.
+        struct IncrementalLoad
+        {
+            vsg::vec3 mPlayerPos;
+            int mRank; // 0 for the cell nearest the player
+        };
 
-        std::optional<ChangeCellGridRequest> mChangeCellGridRequest;
+        void insertCell(CellStore& cell, const DetourNavigator::UpdateGuard* navigatorUpdateGuard,
+            const IncrementalLoad* incremental = nullptr);
 
-        void insertCell(CellStore& cell, Loading::Listener* loadingListener,
-            const DetourNavigator::UpdateGuard* navigatorUpdateGuard);
+        // Task 0060: objects of loaded cells that are not built yet, and the cells that still have some.
+        Misc::BuildQueue<Ptr> mBuildQueue;
+        CellStoreCollection mBuildingCells;
+        std::map<const CellStore*, std::int64_t> mBuildStartUs; // only filled while the load trace is on
+        bool mIncrementalCellBuild;
+        float mIncrementalBudgetMs;
+        int mBuildFrames = 0; // calls of buildPendingObjects since the queue was last empty
+        static constexpr int sFramesBeforeCatchUp = 120; // two seconds at 60 frames a second
 
-        osg::Vec2i mCurrentGridCenter;
+        void buildQueuedObject(const Misc::BuildQueue<Ptr>::Item& item, const DetourNavigator::UpdateGuard* guard);
+        void reportBuiltCells();
+        void finishCell(CellStore& cell);
+
+        vsg::ivec2 mCurrentGridCenter;
+
+        /// Task 0125: points the terrain at the neutral world of `worldspace` (no-op for any other worldspace).
+        void selectNeutralTerrain(const ESM::RefId& worldspace);
 
         // Load and unload cells as necessary to create a cell grid with "X" and "Y" in the center
-        void changeCellGrid(const osg::Vec3f& pos, ESM::ExteriorCellLocation playerCellIndex, bool changeEvent = true);
-
-        void requestChangeCellGrid(const osg::Vec3f& position, const osg::Vec2i& cell, bool changeEvent = true);
+        // incremental: build the new cells' objects over several frames (task 0060, [Cells] incremental cell build)
+        void changeCellGrid(const vsg::vec3& pos, ESM::ExteriorCellLocation playerCellIndex, bool changeEvent = true,
+            bool incremental = false);
 
         void preloadCells(float dt);
-        void preloadTeleportDoorDestinations(const osg::Vec3f& playerPos, const osg::Vec3f& predictedPos);
-        void preloadExteriorGrid(const osg::Vec3f& playerPos, const osg::Vec3f& predictedPos);
+        void preloadTeleportDoorDestinations(const vsg::vec3& playerPos, const vsg::vec3& predictedPos);
+        void preloadExteriorGrid(const vsg::vec3& playerPos, const vsg::vec3& predictedPos);
         void preloadFastTravelDestinations(
-            const osg::Vec3f& playerPos, std::vector<PositionCellGrid>& exteriorPositions);
-        void preloadCellWithSurroundings(MWWorld::CellStore& cell);
-        void preloadCell(MWWorld::CellStore& cell);
-        void preloadTerrain(const osg::Vec3f& pos, ESM::RefId worldspace, bool sync = false);
+            const vsg::vec3& playerPos, std::vector<PositionCellGrid>& exteriorPositions);
 
-        osg::Vec4i gridCenterToBounds(const osg::Vec2i& centerCell) const;
-        osg::Vec2i getNewGridCenter(const osg::Vec3f& pos, const osg::Vec2i* currentGridCenter = nullptr) const;
+        vsg::ivec4 gridCenterToBounds(const vsg::ivec2& centerCell) const;
+        vsg::ivec2 getNewGridCenter(const vsg::vec3& pos, const vsg::ivec2* currentGridCenter = nullptr) const;
 
         void unloadCell(CellStore* cell, const DetourNavigator::UpdateGuard* navigatorUpdateGuard);
-        void loadCell(CellStore& cell, Loading::Listener* loadingListener, bool respawn, const osg::Vec3f& position,
-            const DetourNavigator::UpdateGuard* navigatorUpdateGuard);
+        void loadCell(CellStore& cell, bool respawn, const DetourNavigator::UpdateGuard* navigatorUpdateGuard,
+            const IncrementalLoad* incremental = nullptr);
 
     public:
-        Scene(MWWorld::World& world, MWRender::RenderingManager& rendering, MWPhysics::PhysicsSystem* physics,
+        Scene(MWWorld::World& world, MWRender::RenderManager& rendering, MWPhysics::PhysicsSystem* physics,
             DetourNavigator::Navigator& navigator);
 
         ~Scene();
 
+        /// @return how much of the preload has completed, from 0 to 1
+        float preloadCell(MWWorld::CellStore& cell, bool preloadSurrounding = false);
+        void preloadTerrain(const vsg::vec3& pos, ESM::RefId worldspace, bool sync = false);
         void reloadTerrain();
 
-        void playerMoved(const osg::Vec3f& pos);
+        bool needToChangeCellGrid(const vsg::vec3& playerPos);
 
-        void changePlayerCell(CellStore& newCell, const ESM::Position& position, bool adjustPlayerPos);
+        /// Resets the player to the interior's marker after falling into the void (#1415).
+        void playerMoved(const vsg::vec3& pos);
+
+        void changePlayerCell(CellStore& newCell);
 
         CellStore* getCurrentCell();
 
@@ -163,15 +179,16 @@ namespace MWWorld
 
         void resetCellLoaded() { mCellLoaded = false; }
 
-        void changeToInteriorCell(
-            std::string_view cellName, const ESM::Position& position, bool adjustPlayerPos, bool changeEvent = true);
+        void changeToInteriorCell(std::string_view cellName, const ESM::Position& position, bool changeEvent = true);
         ///< Move to interior cell.
         /// @param changeEvent Set cellChanged flag?
 
-        void changeToExteriorCell(
-            const ESM::RefId& extCellId, const ESM::Position& position, bool adjustPlayerPos, bool changeEvent = true);
+        void changeToExteriorCell(const ESM::RefId& extCellId, const ESM::Position& position, bool changeEvent = true,
+            bool incremental = false);
         ///< Move to exterior cell.
         /// @param changeEvent Set cellChanged flag?
+        /// @param incremental Build the objects of newly loaded cells over several frames (only a border crossing
+        /// asks for this; it applies only when [Cells] incremental cell build is on)
 
         void clear();
         ///< Change into a void
@@ -179,6 +196,18 @@ namespace MWWorld
         void markCellAsUnchanged();
 
         void update(float duration);
+
+        /// Builds queued objects of newly loaded cells until the frame's budget is used. Once a frame, on the main
+        /// thread, at the start of the game's update (where scripts may also add objects). Does nothing when nothing
+        /// is queued.
+        void buildPendingObjects();
+
+        /// True while the object is loaded in an active cell but not built yet: it has no model, no physics body and
+        /// runs no local script, like a disabled object.
+        bool isPendingBuild(const MWWorld::ConstPtr& ptr) const;
+
+        /// An object moved from one active cell record to another while it was waiting to be built.
+        void updatePendingPtr(const Ptr& old, const Ptr& cur);
 
         void addObjectToScene(const Ptr& ptr);
         ///< Add an object that already exists in the world model to the scene.
@@ -199,10 +228,8 @@ namespace MWWorld
 
         void preload(const std::string& mesh, bool useAnim = false);
 
-        void testExteriorCells();
-        void testInteriorCells();
-
-        void reportStats(unsigned int frameNumber, osg::Stats& stats) const;
+        void testExteriorCells(MWState::Loading& state);
+        void testInteriorCells(MWState::Loading& state);
     };
 }
 

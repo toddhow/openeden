@@ -6,8 +6,9 @@
 #include <string>
 #include <vector>
 
-#include <osg/Vec3d>
-#include <osg/ref_ptr>
+#include <vsg/maths/vec3.h>
+#include <vsg/maths/vec4.h>
+#include <vsg/nodes/Group.h>
 
 #include "../../model/world/cellcoordinates.hpp"
 #include "instancedragmodes.hpp"
@@ -17,9 +18,10 @@
 
 class QModelIndex;
 
-namespace osg
+namespace Terrain
 {
-    class Group;
+    class Paging;
+    class View;
 }
 
 namespace CSMWorld
@@ -27,15 +29,9 @@ namespace CSMWorld
     class Data;
 }
 
-namespace Terrain
-{
-    class TerrainGrid;
-}
-
 namespace CSVRender
 {
     class CellWater;
-    class Pathgrid;
     class TagBase;
     class TerrainStorage;
     class Object;
@@ -43,18 +39,25 @@ namespace CSVRender
     class CellArrow;
     class CellBorder;
     class CellMarker;
+    class Pathgrid;
 
     class ObjectMarker;
+    class SceneHost;
 
-    class Cell
+    /// What one cell shows in one view. Owned by its worldspace widget, and goes before the widget's SceneHost.
+    class Cell : public FrameListener
     {
+        SceneHost& mHost;
         ObjectMarker* const mSelectionMarker;
         CSMWorld::Data& mData;
         ESM::RefId mId;
-        osg::ref_ptr<osg::Group> mCellNode;
+        vsg::ref_ptr<vsg::Group> mCellNode;
         std::map<std::string, Object*, Misc::StringUtils::CiComp> mObjects;
-        std::unique_ptr<Terrain::TerrainGrid> mTerrain;
         CSMWorld::CellCoordinates mCoordinates;
+        std::unique_ptr<TerrainStorage> mTerrainStorage;
+        std::unique_ptr<Terrain::Paging> mTerrain;
+        std::unique_ptr<Terrain::View> mTerrainView;
+        vsg::ref_ptr<vsg::Node> mTerrainNode;
         std::unique_ptr<CellArrow> mCellArrows[4];
         std::unique_ptr<CellMarker> mCellMarker;
         std::unique_ptr<CellBorder> mCellBorder;
@@ -64,7 +67,7 @@ namespace CSVRender
         int mSubMode;
         unsigned int mSubModeElementMask;
         bool mUpdateLand, mLandDeleted;
-        TerrainStorage* mTerrainStorage;
+        bool mUpdateLayers = false;
 
         /// Ignored if cell does not have an object with the given ID.
         ///
@@ -93,13 +96,18 @@ namespace CSVRender
     public:
         /// \note Deleted covers both cells that are deleted and cells that don't exist in
         /// the first place.
-        Cell(CSMDoc::Document& document, ObjectMarker* selectionMarker, osg::Group* rootNode, const std::string& id,
+        Cell(CSMDoc::Document& document, ObjectMarker* selectionMarker, SceneHost& host, const std::string& id,
             bool deleted = false, bool isExterior = false);
 
-        ~Cell();
+        ~Cell() override;
 
-        /// \note Returns the pathgrid representation which will exist as long as the cell exists
-        Pathgrid* getPathgrid() const;
+        void frameUpdate(float dt) override;
+
+        /// Where its objects are, for a default camera.
+        std::vector<vsg::dvec3> getObjectPositions() const;
+
+        /// Does something here move by itself, so that the view draws every tick?
+        bool isAnimated() const override;
 
         /// \return Did this call result in a modification of the visual representation of
         /// this cell?
@@ -128,10 +136,12 @@ namespace CSVRender
         float* getAlteredHeight(int inCellX, int inCellY);
 
         void resetAlteredHeights();
-
         void pathgridModified();
 
         void pathgridRemoved();
+
+        /// Null for a deleted cell.
+        Pathgrid* getPathgrid() const;
 
         void landDataChanged(const QModelIndex& topLeft, const QModelIndex& bottomRight);
 
@@ -159,9 +169,9 @@ namespace CSVRender
 
         void handleSelectDrag(Object* object, DragMode dragMode);
 
-        void selectInsideCube(const osg::Vec3d& pointA, const osg::Vec3d& pointB, DragMode dragMode);
+        void selectInsideCube(const vsg::dvec3& pointA, const vsg::dvec3& pointB, DragMode dragMode);
 
-        void selectWithinDistance(const osg::Vec3d& pointA, float distance, DragMode dragMode);
+        void selectWithinDistance(const vsg::dvec3& pointA, float distance, DragMode dragMode);
 
         void setCellArrows(int mask);
 
@@ -173,11 +183,11 @@ namespace CSVRender
 
         bool isDeleted() const;
 
-        osg::ref_ptr<TagBase> getSnapTarget(unsigned int elementMask) const;
+        vsg::ref_ptr<TagBase> getSnapTarget(unsigned int elementMask) const;
 
-        std::vector<osg::ref_ptr<TagBase>> getSelection(unsigned int elementMask) const;
+        std::vector<vsg::ref_ptr<TagBase>> getSelection(unsigned int elementMask) const;
 
-        std::vector<osg::ref_ptr<TagBase>> getEdited(unsigned int elementMask) const;
+        std::vector<vsg::ref_ptr<TagBase>> getEdited(unsigned int elementMask) const;
 
         void setSubMode(int subMode, unsigned int elementMask);
 
@@ -186,8 +196,6 @@ namespace CSVRender
         void reset(unsigned int elementMask);
 
         CSVRender::Object* getObjectByReferenceId(const std::string& referenceId);
-
-        friend class CellNodeCallback;
     };
 }
 

@@ -6,10 +6,13 @@
 #include <deque>
 #include <set>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include <components/misc/rng.hpp>
+#include <components/misc/vsgmath.hpp>
+#include <components/settings/navmeshrendermode.hpp>
 #include <components/vfs/pathutil.hpp>
 
 #include "../mwworld/doorstate.hpp"
@@ -19,19 +22,9 @@
 
 #include "../mwrender/rendermode.hpp"
 
-namespace osg
+namespace MWState
 {
-    class Vec3f;
-    class Vec4f;
-    class Matrixf;
-    class Quat;
-    class Image;
-    class Stats;
-}
-
-namespace Loading
-{
-    class Listener;
+    class Loading;
 }
 
 namespace ESM
@@ -61,13 +54,18 @@ namespace ESM
 
 namespace MWPhysics
 {
+    class PhysicsSystem;
     class RayCastingResult;
     class RayCastingInterface;
 }
 
+namespace MWAnim
+{
+    class Object;
+}
 namespace MWRender
 {
-    class Animation;
+    class PostProcess;
     class Camera;
     class RenderingManager;
     class PostProcessor;
@@ -133,7 +131,7 @@ namespace MWBase
         virtual size_t countSavedGameRecords() const = 0;
         virtual size_t countSavedGameCells() const = 0;
 
-        virtual void write(ESM::ESMWriter& writer, Loading::Listener& listener) const = 0;
+        virtual void write(ESM::ESMWriter& writer, MWState::Loading& state) const = 0;
 
         virtual void readRecord(ESM::ESMReader& reader, uint32_t type) = 0;
 
@@ -219,6 +217,9 @@ namespace MWBase
 
         virtual const std::vector<MWWorld::Weather>& getAllWeather() const = 0;
 
+        /// Post-processing, or null with `[Post Processing] enabled` off.
+        virtual MWRender::PostProcess* getPostProcess() = 0;
+
         virtual int getCurrentWeatherScriptId() const = 0;
 
         virtual const MWWorld::Weather& getCurrentWeather() const = 0;
@@ -273,22 +274,22 @@ namespace MWBase
         virtual void undeleteObject(const MWWorld::Ptr& ptr) = 0;
 
         virtual MWWorld::Ptr moveObject(
-            const MWWorld::Ptr& ptr, const osg::Vec3f& position, bool movePhysics = true, bool moveToActive = false)
+            const MWWorld::Ptr& ptr, const vsg::vec3& position, bool movePhysics = true, bool moveToActive = false)
             = 0;
         ///< @return an updated Ptr in case the Ptr's cell changes
 
-        virtual MWWorld::Ptr moveObject(const MWWorld::Ptr& ptr, MWWorld::CellStore* newCell,
-            const osg::Vec3f& position, bool movePhysics = true, bool keepActive = false)
+        virtual MWWorld::Ptr moveObject(const MWWorld::Ptr& ptr, MWWorld::CellStore* newCell, const vsg::vec3& position,
+            bool movePhysics = true, bool keepActive = false)
             = 0;
         ///< @return an updated Ptr
 
-        virtual MWWorld::Ptr moveObjectBy(const MWWorld::Ptr& ptr, const osg::Vec3f& vec, bool moveToActive) = 0;
+        virtual MWWorld::Ptr moveObjectBy(const MWWorld::Ptr& ptr, const vsg::vec3& vec, bool moveToActive) = 0;
         ///< @return an updated Ptr
 
         virtual void scaleObject(const MWWorld::Ptr& ptr, float scale, bool force = false) = 0;
 
         virtual void rotateObject(
-            const MWWorld::Ptr& ptr, const osg::Vec3f& rot, RotationFlags flags = RotationFlag_inverseOrder)
+            const MWWorld::Ptr& ptr, const vsg::vec3& rot, RotationFlags flags = RotationFlag_inverseOrder)
             = 0;
 
         virtual MWWorld::Ptr placeObject(
@@ -304,15 +305,16 @@ namespace MWBase
         /// relative to \a referenceObject (but the object may be placed somewhere else if the wanted location is
         /// obstructed).
 
-        virtual void queueMovement(const MWWorld::Ptr& ptr, const osg::Vec3f& velocity) = 0;
+        virtual void queueMovement(const MWWorld::Ptr& ptr, const vsg::vec3& velocity) = 0;
         ///< Queues movement for \a ptr (in local space), to be applied in the next call to
         /// doPhysics.
 
         virtual void updateAnimatedCollisionShape(const MWWorld::Ptr& ptr) = 0;
 
+        virtual MWPhysics::PhysicsSystem* getPhysicsSystem() const = 0;
         virtual const MWPhysics::RayCastingInterface* getRayCasting() const = 0;
 
-        virtual bool castRenderingRay(MWPhysics::RayCastingResult& res, const osg::Vec3f& from, const osg::Vec3f& to,
+        virtual bool castRenderingRay(MWPhysics::RayCastingResult& res, const vsg::vec3& from, const vsg::vec3& to,
             bool ignorePlayer, bool ignoreActors, std::span<const MWWorld::Ptr> ignoreList = {})
             = 0;
 
@@ -325,6 +327,18 @@ namespace MWBase
         /// \return Resulting mode
 
         virtual bool toggleRenderMode(MWRender::RenderMode mode) = 0;
+
+        /// The cmRagdoll debug console command (task 0035). Returns false, with the reason in message, if it did not
+        /// run.
+        virtual bool spawnDebugRagdoll(const MWWorld::ConstPtr& ptr, std::string& message) = 0;
+
+        /// The `texturemips` console command (task 0080): the texture mip swapper's status, a manual level, or off.
+        virtual std::string textureMipsCommand(const std::string& argument) = 0;
+
+        /// Task 0080: drops the terrain views that were built ahead of the player (the layer arrays they bind stay
+        /// alive otherwise while a texture mip swap tries to free them).
+        virtual void releaseTerrainPreload() = 0;
+        virtual void removeDebugRagdoll() = 0;
         ///< Toggle a render mode.
         ///< \return Resulting mode
 
@@ -356,14 +370,13 @@ namespace MWBase
         virtual bool isWading(const MWWorld::ConstPtr& object) const = 0;
         /// Is the head of the creature underwater?
         virtual bool isSubmerged(const MWWorld::ConstPtr& object) const = 0;
-        virtual bool isUnderwater(const MWWorld::CellStore* cell, const osg::Vec3f& pos) const = 0;
+        virtual bool isUnderwater(const MWWorld::CellStore* cell, const vsg::vec3& pos) const = 0;
         virtual bool isUnderwater(const MWWorld::ConstPtr& object, const float heightRatio) const = 0;
         virtual bool isWaterWalkingCastableOnTarget(const MWWorld::ConstPtr& target) const = 0;
         virtual bool isOnGround(const MWWorld::Ptr& ptr) const = 0;
 
-        virtual osg::Matrixf getActorHeadTransform(const MWWorld::ConstPtr& actor) const = 0;
+        virtual vsg::vec3 getActorHeadPosition(const MWWorld::ConstPtr& actor) const = 0;
 
-        virtual MWRender::Camera* getCamera() = 0;
         virtual void togglePOV(bool force = false) = 0;
         virtual bool isFirstPerson() const = 0;
         virtual bool isPreviewModeEnabled() const = 0;
@@ -394,12 +407,12 @@ namespace MWBase
             = 0; ///< @return true if the player is colliding with \a object
         virtual bool getActorCollidingWith(const MWWorld::ConstPtr& object)
             = 0; ///< @return true if any actor is colliding with \a object
-        virtual void hurtStandingActors(const MWWorld::ConstPtr& object, float dmgPerSecond) = 0;
+        virtual void hurtStandingActors(const MWWorld::ConstPtr& object, float dmg) = 0;
         ///< Apply a health difference to any actors standing on \a object.
-        /// To hurt actors, healthPerSecond should be a positive value. For a negative value, actors will be healed.
-        virtual void hurtCollidingActors(const MWWorld::ConstPtr& object, float dmgPerSecond) = 0;
+        /// To hurt actors, health should be a positive value. For a negative value, actors will be healed.
+        virtual void hurtCollidingActors(const MWWorld::ConstPtr& object, float dmg) = 0;
         ///< Apply a health difference to any actors colliding with \a object.
-        /// To hurt actors, healthPerSecond should be a positive value. For a negative value, actors will be healed.
+        /// To hurt actors, health should be a positive value. For a negative value, actors will be healed.
 
         virtual float getWindSpeed() const = 0;
 
@@ -412,7 +425,7 @@ namespace MWBase
         ///< get Line of Sight (morrowind stupid implementation)
 
         virtual float getDistToNearestRayHit(
-            const osg::Vec3f& from, const osg::Vec3f& dir, float maxDist, bool includeWater = false)
+            const vsg::vec3& from, const vsg::vec3& dir, float maxDist, bool includeWater = false)
             = 0;
 
         virtual void enableActorCollision(const MWWorld::Ptr& actor, bool enable) = 0;
@@ -429,12 +442,9 @@ namespace MWBase
         virtual int canRest() const = 0;
 
         /// \todo Probably shouldn't be here
-        virtual MWRender::Animation* getAnimation(const MWWorld::Ptr& ptr) = 0;
-        virtual const MWRender::Animation* getAnimation(const MWWorld::ConstPtr& ptr) const = 0;
+        virtual MWAnim::Object* getAnimation(const MWWorld::Ptr& ptr) = 0;
+        virtual const MWAnim::Object* getAnimation(const MWWorld::ConstPtr& ptr) const = 0;
         virtual void reattachPlayerCamera() = 0;
-
-        /// \todo this does not belong here
-        virtual void screenshot(osg::Image* image, int w, int h) = 0;
 
         /// Find default position inside exterior cell specified by name
         /// \return empty RefId if exterior with given name not exists, the cell's RefId otherwise
@@ -472,11 +482,11 @@ namespace MWBase
 
         virtual void castSpell(const MWWorld::Ptr& actor, bool scriptedSpell = false) = 0;
 
-        virtual void launchMagicBolt(const ESM::RefId& spellId, const MWWorld::Ptr& caster,
-            const osg::Vec3f& fallbackDirection, ESM::RefNum item)
+        virtual void launchMagicBolt(
+            const ESM::RefId& spellId, const MWWorld::Ptr& caster, const vsg::vec3& fallbackDirection, ESM::RefNum item)
             = 0;
-        virtual void launchProjectile(MWWorld::Ptr& actor, MWWorld::Ptr& projectile, const osg::Vec3f& worldPos,
-            const osg::Quat& orient, MWWorld::Ptr& bow, float speed, float attackStrength)
+        virtual void launchProjectile(MWWorld::Ptr& actor, MWWorld::Ptr& projectile, const vsg::vec3& worldPos,
+            const vsg::dquat& orient, MWWorld::Ptr& bow, float speed, float attackStrength)
             = 0;
         virtual void updateProjectilesCasters() = 0;
 
@@ -489,13 +499,13 @@ namespace MWBase
         // Allow NPCs to use torches?
         virtual bool useTorches() const = 0;
 
-        virtual const osg::Vec4f& getSunLightPosition() const = 0;
+        virtual vsg::vec4 getSunLightPosition() const = 0;
         virtual float getSunVisibility() const = 0;
         virtual float getSunPercentage() const = 0;
 
         virtual float getPhysicsFrameRateDt() const = 0;
 
-        virtual bool findInteriorPositionInWorldSpace(const MWWorld::CellStore* cell, osg::Vec3f& result) = 0;
+        virtual bool findInteriorPositionInWorldSpace(const MWWorld::CellStore* cell, vsg::vec3& result) = 0;
 
         /// Teleports \a ptr to the closest reference of \a id (e.g. DivineMarker, PrisonMarker, TempleMarker)
         /// @note id must be lower case
@@ -526,7 +536,7 @@ namespace MWBase
         virtual void spawnRandomCreature(const ESM::RefId& creatureList) = 0;
 
         virtual void spawnEffect(VFS::Path::NormalizedView model, const std::string& textureOverride,
-            const osg::Vec3f& worldPos, float scale = 1.f, bool isMagicVFX = true, bool useAmbientLight = true,
+            const vsg::vec3& worldPos, float scale = 1.f, bool isMagicVFX = true, bool useAmbientLight = true,
             std::string_view effectId = {}, bool loop = false)
             = 0;
 
@@ -536,7 +546,7 @@ namespace MWBase
         virtual bool isInStorm() const = 0;
 
         /// @see MWWorld::WeatherManager::getStormDirection
-        virtual osg::Vec3f getStormDirection() const = 0;
+        virtual vsg::vec3 getStormDirection() const = 0;
 
         /// Resets all actors in the current active cells to their original location within that cell.
         virtual void resetActors() = 0;
@@ -545,7 +555,7 @@ namespace MWBase
 
         /// Return a vector aiming the actor's weapon towards a target.
         /// @note The length of the vector is the distance between actor and target.
-        virtual osg::Vec3f aimToTarget(
+        virtual vsg::vec3 aimToTarget(
             const MWWorld::ConstPtr& actor, const MWWorld::ConstPtr& target, bool isRangedCombat)
             = 0;
 
@@ -559,13 +569,13 @@ namespace MWBase
         virtual void setPlayerTraveling(bool traveling) = 0;
         virtual bool isPlayerTraveling() const = 0;
 
-        virtual void rotateWorldObject(const MWWorld::Ptr& ptr, const osg::Quat& rotate) = 0;
+        virtual void rotateWorldObject(const MWWorld::Ptr& ptr, const vsg::dquat& rotate) = 0;
 
         /// Return terrain height at \a worldPos position.
-        virtual float getTerrainHeightAt(const osg::Vec3f& worldPos, ESM::RefId worldspace) const = 0;
+        virtual float getTerrainHeightAt(const vsg::vec3& worldPos, ESM::RefId worldspace) const = 0;
 
         /// Return physical or rendering half extents of the given actor.
-        virtual osg::Vec3f getHalfExtents(const MWWorld::ConstPtr& actor, bool rendering = false) const = 0;
+        virtual vsg::vec3 getHalfExtents(const MWWorld::ConstPtr& actor, bool rendering = false) const = 0;
 
         /// Export scene graph to a file and return the filename.
         /// \param ptr object to export scene graph for (if empty, export entire scene graph)
@@ -576,29 +586,25 @@ namespace MWBase
 
         virtual DetourNavigator::Navigator* getNavigator() const = 0;
 
-        virtual void updateActorPath(const MWWorld::ConstPtr& actor, const std::deque<osg::Vec3f>& path,
-            const DetourNavigator::AgentBounds& agentBounds, const osg::Vec3f& start, const osg::Vec3f& end) const = 0;
+        virtual void updateActorPath(const MWWorld::ConstPtr& actor, const std::deque<vsg::vec3>& path,
+            const DetourNavigator::AgentBounds& agentBounds, const vsg::vec3& start, const vsg::vec3& end) const = 0;
 
         virtual void removeActorPath(const MWWorld::ConstPtr& actor) const = 0;
 
         virtual void setNavMeshNumberToRender(const std::size_t value) = 0;
 
+        virtual void setNavMeshRenderMode(Settings::NavMeshRenderMode value) = 0;
+
         virtual DetourNavigator::AgentBounds getPathfindingAgentBounds(const MWWorld::ConstPtr& actor) const = 0;
 
         virtual bool hasCollisionWithDoor(
-            const MWWorld::ConstPtr& door, const osg::Vec3f& position, const osg::Vec3f& destination) const = 0;
+            const MWWorld::ConstPtr& door, const vsg::vec3& position, const vsg::vec3& destination) const = 0;
 
-        virtual bool isAreaOccupiedByOtherActor(const MWWorld::ConstPtr& actor, const osg::Vec3f& position) const = 0;
-
-        virtual void reportStats(unsigned int frameNumber, osg::Stats& stats) const = 0;
+        virtual bool isAreaOccupiedByOtherActor(const MWWorld::ConstPtr& actor, const vsg::vec3& position) const = 0;
 
         virtual std::vector<MWWorld::Ptr> getAll(const ESM::RefId& id) = 0;
 
         virtual Misc::Rng::Generator& getPrng() = 0;
-
-        virtual MWRender::RenderingManager* getRenderingManager() = 0;
-
-        virtual MWRender::PostProcessor* getPostProcessor() = 0;
 
         virtual MWWorld::DateTimeManager* getTimeManager() = 0;
 

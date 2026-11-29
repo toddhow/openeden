@@ -18,12 +18,16 @@ namespace MWGui
     private:
         void updateLogView();
         void updateLuaProfile();
-        void updateBulletProfile();
+        void updatePhysicsProfile();
+        void updateExtensionProfile();
 
         MyGUI::TabControl* mTabControl;
         MyGUI::EditBox* mLogView;
         MyGUI::EditBox* mLuaProfiler;
-        MyGUI::EditBox* mBulletProfilerEdit;
+        MyGUI::EditBox* mPhysicsProfilerEdit;
+        bool mPhysicsProfileDumped = false;
+        MyGUI::EditBox* mExtensionProfiler;
+        std::size_t mExtensionsTabIndex = 0;
     };
 
 }

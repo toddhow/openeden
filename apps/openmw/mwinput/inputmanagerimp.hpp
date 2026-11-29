@@ -3,9 +3,6 @@
 
 #include <memory>
 
-#include <osg/ref_ptr>
-#include <osgViewer/ViewerEventHandlers>
-
 #include <components/sdlutil/events.hpp>
 #include <components/settings/settings.hpp>
 #include <filesystem>
@@ -31,6 +28,11 @@ namespace SDLUtil
 
 struct SDL_Window;
 
+namespace UiRml
+{
+    class InputTarget;
+}
+
 namespace MWInput
 {
     class ControlSwitch;
@@ -41,6 +43,7 @@ namespace MWInput
     class MouseManager;
     class SensorManager;
     class GyroManager;
+    class UiInputFilter;
 
     /**
      * @brief Class that provides a high-level API for game input
@@ -48,9 +51,8 @@ namespace MWInput
     class InputManager final : public MWBase::InputManager
     {
     public:
-        InputManager(SDL_Window* window, osg::ref_ptr<osgViewer::Viewer> viewer,
-            osg::ref_ptr<osgViewer::ScreenCaptureHandler> screenCaptureHandler, const std::filesystem::path& userFile,
-            bool userFileExists, const std::filesystem::path& userControllerBindingsFile,
+        InputManager(SDL_Window* window, const std::filesystem::path& userFile, bool userFileExists,
+            const std::filesystem::path& userControllerBindingsFile,
             const std::filesystem::path& controllerBindingsFile, bool grab);
 
         ~InputManager() final;
@@ -105,6 +107,16 @@ namespace MWInput
         void executeAction(int action) override;
 
         bool controlsDisabled() override { return mControlsDisabled; }
+        bool shouldShowCursor{};
+        void setWindowListener(SDLUtil::WindowListener* listener);
+        void enableMouse(bool enable);
+
+        bool getScreenshotRequest();
+
+        /// Task 0111 (U2): the RmlUi overlay (or null) that takes the input events that are its own; see
+        /// UiInputFilter. Not owned. Call it again with null before the overlay goes.
+        void setUiInputTarget(UiRml::InputTarget* target);
+        void setUiFocusEntry(int controllerButton, int scancode);
 
     private:
         bool mControlsDisabled;
@@ -120,6 +132,7 @@ namespace MWInput
         std::unique_ptr<ControllerManager> mControllerManager;
         std::unique_ptr<SensorManager> mSensorManager;
         std::unique_ptr<GyroManager> mGyroManager;
+        std::unique_ptr<UiInputFilter> mUiFilter;
     };
 }
 #endif

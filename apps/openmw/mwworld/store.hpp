@@ -9,9 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <components/esm/attr.hpp>
 #include <components/esm/refid.hpp>
-#include <components/esm/util.hpp>
 #include <components/esm3/loadcell.hpp>
 #include <components/esm3/loaddial.hpp>
 #include <components/esm3/loadglob.hpp>
@@ -24,6 +22,8 @@
 #include <components/esm4/loadcell.hpp>
 #include <components/esm4/loadland.hpp>
 #include <components/esm4/loadrefr.hpp>
+#include <components/esmbridge/attr.hpp>
+#include <components/esmbridge/util.hpp>
 #include <components/misc/rng.hpp>
 #include <components/misc/strings/algorithm.hpp>
 
@@ -263,6 +263,7 @@ namespace MWWorld
         // Must be threadsafe! Called from terrain background loading threads.
         // Not a big deal here, since ESM::LandTexture can never be modified or inserted/erased
         const std::string* search(std::uint32_t index, int plugin) const;
+        const std::map<PluginIndex, ESM::RefId>& getMappings() const { return mMappings; }
 
         size_t getSize() const override;
         bool eraseStatic(const ESM::RefId& id) override;

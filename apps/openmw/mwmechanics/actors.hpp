@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include <vsg/core/ref_ptr.h>
+
 #include "actor.hpp"
 
 namespace ESM
@@ -15,11 +17,10 @@ namespace ESM
     class ESMWriter;
 }
 
-namespace osg
+namespace vsgUtil
 {
-    class Vec3f;
+    class UpdateThreads;
 }
-
 namespace Loading
 {
     class Listener;
@@ -40,6 +41,11 @@ namespace MWMechanics
     class Actors
     {
     public:
+        Actors();
+        ~Actors();
+
+        void setUpdateThreads(vsg::ref_ptr<vsgUtil::UpdateThreads> threads);
+
         std::list<Actor>::const_iterator begin() const { return mActors.begin(); }
         std::list<Actor>::const_iterator end() const { return mActors.end(); }
         std::size_t size() const { return mActors.size(); }
@@ -84,10 +90,10 @@ namespace MWMechanics
         /// Removes an actor from combat and makes all of their allies stop fighting the actor's targets
         void stopCombat(const MWWorld::Ptr& ptr) const;
 
-        void playIdleDialogue(const MWWorld::Ptr& actor) const;
+        void playIdleDialogue(const MWWorld::Ptr& actor, float dt) const;
         void updateMovementSpeed(const MWWorld::Ptr& actor) const;
-        void updateGreetingState(const MWWorld::Ptr& actor, Actor& actorState, bool turnOnly);
-        void turnActorToFacePlayer(const MWWorld::Ptr& actor, Actor& actorState, const osg::Vec3f& dir) const;
+        void updateGreetingState(const MWWorld::Ptr& actor, float duration, Actor& actorState, bool turnOnly);
+        void turnActorToFacePlayer(const MWWorld::Ptr& actor, Actor& actorState, const vsg::vec3& dir) const;
 
         void rest(double hours, bool sleep) const;
         ///< Update actors while the player is waiting or sleeping.
@@ -114,6 +120,7 @@ namespace MWMechanics
 
         bool playAnimationGroup(const MWWorld::Ptr& ptr, std::string_view groupName, int mode, uint32_t number,
             bool scripted = false) const;
+        std::string cmStyleCommand(const MWWorld::Ptr& ptr, std::string_view argument) const;
         bool playAnimationGroupLua(const MWWorld::Ptr& ptr, std::string_view groupName, uint32_t loops, float speed,
             std::string_view startKey, std::string_view stopKey, bool forceLoop);
         void enableLuaAnimations(const MWWorld::Ptr& ptr, bool enable);
@@ -123,9 +130,9 @@ namespace MWMechanics
         void persistAnimationStates() const;
         void clearAnimationQueue(const MWWorld::Ptr& ptr, bool clearScripted);
 
-        void getObjectsInRange(const osg::Vec3f& position, float radius, std::vector<MWWorld::Ptr>& out) const;
+        void getObjectsInRange(const vsg::vec3& position, float radius, std::vector<MWWorld::Ptr>& out) const;
 
-        bool isAnyObjectInRange(const osg::Vec3f& position, float radius) const;
+        bool isAnyObjectInRange(const vsg::vec3& position, float radius) const;
 
         void cleanupSummonedCreature(ESM::RefNum creature) const;
 
@@ -166,6 +173,10 @@ namespace MWMechanics
         GreetingState getGreetingState(const MWWorld::Ptr& ptr) const;
 
     private:
+        vsg::ref_ptr<vsgUtil::UpdateThreads> mUpdateThreads;
+        class RunAnimations;
+        std::vector<vsg::ref_ptr<RunAnimations>> mUpdateOperations;
+
         std::map<ESM::RefId, int> mDeathCount;
         std::list<Actor> mActors;
         std::map<const MWWorld::LiveCellRefBase*, std::list<Actor>::iterator> mIndex;
@@ -178,6 +189,7 @@ namespace MWMechanics
         float mSneakSkillTimer = 0; // Times sneak skill progress from "avoid notice"
 
         void updateVisibility(const MWWorld::Ptr& ptr, CharacterController& ctrl) const;
+        void update(const std::vector<CharacterController*>& ctrls, float dt) const;
 
         void adjustMagicEffects(const MWWorld::Ptr& creature, float duration) const;
 

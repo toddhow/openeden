@@ -3,8 +3,8 @@
 
 #include <memory>
 
+#include "hudreplaced.hpp"
 #include "mapwindow.hpp"
-#include "spellicons.hpp"
 #include "statswatcher.hpp"
 
 namespace MWWorld
@@ -15,13 +15,14 @@ namespace MWWorld
 namespace MWGui
 {
     class DragAndDrop;
+    class SpellIcons;
     class ItemWidget;
     class SpellWidget;
 
     class HUD : public WindowBase, public LocalMapBase, public StatsListener
     {
     public:
-        HUD(CustomMarkerCollection& customMarkers, DragAndDrop* dragAndDrop, MWRender::LocalMap* localMapRender);
+        HUD(CustomMarkerCollection& customMarkers, DragAndDrop* dragAndDrop, MWRender::Map* localMapRender);
         virtual ~HUD();
         void setValue(std::string_view id, const MWMechanics::DynamicStat<float>& value) override;
 
@@ -100,6 +101,9 @@ namespace MWGui
         bool mSpellVisible = true;
         bool mWorldMouseOver = false;
         bool mIsDrowning = false;
+        ReplacedHudParts mReplaced;
+        bool mMinimapWanted
+            = true; // task 0244: what was last asked of the minimap, restored when it is no longer replaced
 
         void onWorldClicked(MyGUI::Widget* sender);
         void onWorldMouseOver(MyGUI::Widget* sender, int x, int y);
@@ -114,6 +118,9 @@ namespace MWGui
         void doorMarkerCreated(MyGUI::Widget* marker) override;
 
         void updateEnemyHealthBar();
+
+        /// Task 0188: hides, and later gives back, the parts a game pack's own HUD replaces (see `hudreplaced.hpp`).
+        void updateReplacedParts();
 
         void updatePositions();
     };

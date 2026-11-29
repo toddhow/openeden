@@ -1,20 +1,22 @@
 #include "cell.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <set>
 #include <utility>
 
-#include <osg/Callback>
-#include <osg/Group>
-#include <osg/Node>
-#include <osg/NodeVisitor>
-#include <osg/Referenced>
+#include <vsg/nodes/Group.h>
 
+#include <components/debug/debuglog.hpp>
 #include <components/esm/defs.hpp>
 #include <components/esm3/loadcell.hpp>
 #include <components/esm3/loadland.hpp>
 #include <components/misc/strings/lower.hpp>
-#include <components/terrain/terraingrid.hpp>
+#include <components/pipeline/builder.hpp>
+#include <components/resource/resourcesystem.hpp>
+#include <components/terrain/paging.hpp>
+#include <components/vsgutil/compilecontext.hpp>
+#include <components/vsgutil/compileop.hpp>
 
 #include "../../model/doc/document.hpp"
 #include "../../model/world/idtable.hpp"
@@ -25,8 +27,10 @@
 #include "cellwater.hpp"
 #include "instancedragmodes.hpp"
 #include "mask.hpp"
+#include "object.hpp"
 #include "objectmarker.hpp"
 #include "pathgrid.hpp"
+#include "scenehost.hpp"
 #include "terrainstorage.hpp"
 #include "worldspacewidget.hpp"
 
@@ -42,34 +46,6 @@
 #include <apps/opencs/model/world/refcollection.hpp>
 #include <apps/opencs/model/world/universalid.hpp>
 #include <apps/opencs/view/render/tagbase.hpp>
-
-namespace CSVRender
-{
-    class CellNodeContainer : public osg::Referenced
-    {
-    public:
-        CellNodeContainer(Cell* cell)
-            : mCell(cell)
-        {
-        }
-
-        Cell* getCell() { return mCell; }
-
-    private:
-        Cell* mCell;
-    };
-
-    class CellNodeCallback : public osg::NodeCallback
-    {
-    public:
-        void operator()(osg::Node* node, osg::NodeVisitor* nv) override
-        {
-            traverse(node, nv);
-            CellNodeContainer* container = static_cast<CellNodeContainer*>(node->getUserData());
-            container->getCell()->updateLand();
-        }
-    };
-}
 
 bool CSVRender::Cell::removeObject(const std::string& id)
 {
@@ -92,9 +68,12 @@ std::map<std::string, CSVRender::Object*>::iterator CSVRender::Cell::removeObjec
 
 bool CSVRender::Cell::addObjects(int start, int end)
 {
-    bool modified = false;
-
     const CSMWorld::RefCollection& collection = mData.getReferences();
+
+    // One group for those added together, compiled at once and left in the cell: compiling each object alone costs a
+    // submission each.
+    auto batch = vsg::Group::create();
+    std::vector<std::pair<std::string, std::unique_ptr<Object>>> added;
 
     for (int i = start; i <= end; ++i)
     {
@@ -106,14 +85,18 @@ bool CSVRender::Cell::addObjects(int start, int end)
         {
             const std::string& id = collection.getRecord(i).get().mId.getRefIdString();
 
-            auto object = std::make_unique<Object>(mData, mCellNode, id, false);
-
-            mObjects.insert(std::make_pair(id, object.release()));
-            modified = true;
+            added.emplace_back(id, std::make_unique<Object>(mData, mHost, *batch, id, false));
         }
     }
 
-    return modified;
+    if (added.empty())
+        return false;
+
+    mHost.compileContext()->compile(batch);
+    mCellNode->addChild(batch);
+    for (auto& [id, object] : added)
+        mObjects.insert(std::make_pair(id, object.release()));
+    return true;
 }
 
 void CSVRender::Cell::updateLand()
@@ -137,38 +120,62 @@ void CSVRender::Cell::updateLand()
 
     const ESM::Land& esmLand = land.getRecord(mId).get();
 
-    if (mTerrain)
+    if (!mTerrain)
     {
-        mTerrain->unloadCell(mCoordinates.getX(), mCoordinates.getY());
-        mTerrain->clearAssociatedCaches();
-    }
-    else
-    {
-        constexpr double expiryDelay = 0;
-        mTerrain = std::make_unique<Terrain::TerrainGrid>(mCellNode, mCellNode, mData.getResourceSystem().get(),
-            mTerrainStorage, Mask_Terrain, ESM::Cell::sDefaultWorldspaceId, expiryDelay);
+        Resource::ResourceSystem& resources = mHost.resources();
+        mTerrain = std::make_unique<Terrain::Paging>(mHost.compileContext(), resources.textureOptions,
+            resources.shaderOptions, resources.builder->createSampler());
+        mTerrain->setStorage(mTerrainStorage.get());
+        mTerrainView = mTerrain->createView();
+        mTerrainNode = SceneHost::maskNode(Mask_Terrain, mTerrainView->node());
     }
 
-    mTerrain->loadCell(esmLand.mX, esmLand.mY);
+    const auto rebuildStart = std::chrono::steady_clock::now();
+    // A rebuild must read the land again, not the batch data of the last time.
+    if (mUpdateLayers)
+    {
+        mUpdateLayers = false;
+        mTerrain->setStorage(mTerrainStorage.get());
+    }
+    mTerrain->clearCache();
+
+    // One cell's bounds in one batch: the alteration hooks of TerrainStorage do not know which cell they are asked
+    // about.
+    if (auto compile = mTerrain->updateViewForCell(
+            *mTerrainView, vsg::ivec2(esmLand.mX, esmLand.mY), mTerrainStorage->cellWorldSize))
+        compile->operate();
+    auto& children = mCellNode->children;
+    if (std::find(children.begin(), children.end(), mTerrainNode) == children.end())
+        mCellNode->addChild(mTerrainNode);
 
     if (!mCellBorder)
-        mCellBorder = std::make_unique<CellBorder>(mCellNode, mCoordinates);
+        mCellBorder = std::make_unique<CellBorder>(mHost, *mCellNode, mCoordinates);
 
     mCellBorder->buildShape(esmLand);
+    Log(Debug::Debug)
+        << "Terrain of " << mId.getRefIdString() << " rebuilt in "
+        << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rebuildStart).count() << " ms";
+    mHost.requestRedraw();
 }
 
 void CSVRender::Cell::unloadLand()
 {
     if (mTerrain)
-        mTerrain->unloadCell(mCoordinates.getX(), mCoordinates.getY());
+    {
+        mTerrain->clearView(*mTerrainView);
+        auto& children = mCellNode->children;
+        children.erase(std::remove(children.begin(), children.end(), mTerrainNode), children.end());
+    }
 
     if (mCellBorder)
         mCellBorder.reset();
+    mHost.requestRedraw();
 }
 
-CSVRender::Cell::Cell(CSMDoc::Document& document, ObjectMarker* selectionMarker, osg::Group* rootNode,
-    const std::string& id, bool deleted, bool isExterior)
-    : mSelectionMarker(selectionMarker)
+CSVRender::Cell::Cell(CSMDoc::Document& document, ObjectMarker* selectionMarker, SceneHost& host, const std::string& id,
+    bool deleted, bool isExterior)
+    : mHost(host)
+    , mSelectionMarker(selectionMarker)
     , mData(document.getData())
     , mId(ESM::RefId::stringRefId(id))
     , mDeleted(deleted)
@@ -179,15 +186,15 @@ CSVRender::Cell::Cell(CSMDoc::Document& document, ObjectMarker* selectionMarker,
 {
     std::pair<CSMWorld::CellCoordinates, bool> result = CSMWorld::CellCoordinates::fromId(id);
 
-    mTerrainStorage = new TerrainStorage(mData);
-
     if (result.second)
         mCoordinates = result.first;
 
-    mCellNode = new osg::Group;
-    mCellNode->setUserData(new CellNodeContainer(this));
-    mCellNode->setUpdateCallback(new CellNodeCallback);
-    rootNode->addChild(mCellNode);
+    mTerrainStorage = std::make_unique<TerrainStorage>(mData);
+
+    mCellNode = vsg::Group::create();
+    mHost.compileContext()->compile(mCellNode);
+    mHost.contentRoot().addChild(mCellNode);
+    mHost.addListener(*this);
 
     setCellMarker();
 
@@ -212,22 +219,61 @@ CSVRender::Cell::Cell(CSMDoc::Document& document, ObjectMarker* selectionMarker,
             updateLand();
         }
 
-        mPathgrid = std::make_unique<Pathgrid>(mData, mCellNode, mId.getRefIdString(), mCoordinates);
-        mCellWater = std::make_unique<CellWater>(mData, mCellNode, mId.getRefIdString(), mCoordinates);
+        mPathgrid = std::make_unique<Pathgrid>(mData, mHost, *mCellNode, mId.getRefIdString(), mCoordinates);
+        mCellWater = std::make_unique<CellWater>(mHost, *mCellNode, mId.getRefIdString(), mCoordinates);
     }
+    mHost.requestRedraw();
 }
 
 CSVRender::Cell::~Cell()
 {
+    mHost.removeListener(*this);
+
     for (std::map<std::string, Object*>::iterator iter(mObjects.begin()); iter != mObjects.end(); ++iter)
         delete iter->second;
 
-    mCellNode->getParent(0)->removeChild(mCellNode);
+    // Each of these detaches its own nodes. So does the terrain, before the storage it reads goes.
+    mPathgrid.reset();
+    mCellWater.reset();
+    mCellBorder.reset();
+    mCellMarker.reset();
+    for (auto& arrow : mCellArrows)
+        arrow.reset();
+    if (mTerrain)
+        mTerrain->clearView(*mTerrainView);
+
+    auto& children = mHost.contentRoot().children;
+    children.erase(std::remove(children.begin(), children.end(), vsg::ref_ptr<vsg::Node>(mCellNode)), children.end());
+    mHost.compileContext()->detach(mCellNode);
+    mHost.requestRedraw();
 }
 
-CSVRender::Pathgrid* CSVRender::Cell::getPathgrid() const
+void CSVRender::Cell::frameUpdate(float dt)
 {
-    return mPathgrid.get();
+    for (auto& [_, object] : mObjects)
+        object->frameUpdate(dt);
+    if (mPathgrid)
+        mPathgrid->update();
+    updateLand();
+    if (mCellMarker)
+        mCellMarker->update();
+}
+
+bool CSVRender::Cell::isAnimated() const
+{
+    return std::any_of(mObjects.begin(), mObjects.end(), [](const auto& entry) { return entry.second->isAnimated(); });
+}
+
+std::vector<vsg::dvec3> CSVRender::Cell::getObjectPositions() const
+{
+    std::vector<vsg::dvec3> positions;
+    positions.reserve(mObjects.size());
+    for (const auto& [_, object] : mObjects)
+    {
+        const ESM::Position position = object->getPosition();
+        positions.emplace_back(position.pos[0], position.pos[1], position.pos[2]);
+    }
+    return positions;
 }
 
 bool CSVRender::Cell::referenceableDataChanged(const QModelIndex& topLeft, const QModelIndex& bottomRight)
@@ -318,7 +364,8 @@ bool CSVRender::Cell::referenceDataChanged(const QModelIndex& topLeft, const QMo
     {
         if (!mapIter->second)
         {
-            mObjects.insert(std::make_pair(mapIter->first, new Object(mData, mCellNode, mapIter->first, false)));
+            mObjects.insert(std::make_pair(
+                mapIter->first, new Object(mData, mHost, *mCellNode, mapIter->first, false, false, true)));
 
             modified = true;
         }
@@ -394,6 +441,11 @@ void CSVRender::Cell::pathgridRemoved()
         mPathgrid->removeGeometry();
 }
 
+CSVRender::Pathgrid* CSVRender::Cell::getPathgrid() const
+{
+    return mPathgrid.get();
+}
+
 void CSVRender::Cell::landDataChanged(const QModelIndex& topLeft, const QModelIndex& bottomRight)
 {
     mUpdateLand = true;
@@ -414,16 +466,19 @@ void CSVRender::Cell::landAdded(const QModelIndex& parent, int start, int end)
 void CSVRender::Cell::landTextureChanged(const QModelIndex& topLeft, const QModelIndex& bottomRight)
 {
     mUpdateLand = true;
+    mUpdateLayers = true;
 }
 
 void CSVRender::Cell::landTextureAboutToBeRemoved(const QModelIndex& parent, int start, int end)
 {
     mUpdateLand = true;
+    mUpdateLayers = true;
 }
 
 void CSVRender::Cell::landTextureAdded(const QModelIndex& parent, int start, int end)
 {
     mUpdateLand = true;
+    mUpdateLayers = true;
 }
 
 void CSVRender::Cell::reloadAssets()
@@ -433,11 +488,8 @@ void CSVRender::Cell::reloadAssets()
         iter->second->reloadAssets();
     }
 
-    if (mTerrain)
-    {
-        mTerrain->unloadCell(mCoordinates.getX(), mCoordinates.getY());
-        mTerrain->loadCell(mCoordinates.getX(), mCoordinates.getY());
-    }
+    mUpdateLand = true;
+    mUpdateLayers = true;
 
     if (mCellWater)
         mCellWater->reloadAssets();
@@ -529,7 +581,7 @@ void CSVRender::Cell::handleSelectDrag(Object* object, DragMode dragMode)
         mSelectionMarker->addToSelectionHistory(object->getReferenceId(), false);
 }
 
-void CSVRender::Cell::selectInsideCube(const osg::Vec3d& pointA, const osg::Vec3d& pointB, DragMode dragMode)
+void CSVRender::Cell::selectInsideCube(const vsg::dvec3& pointA, const vsg::dvec3& pointB, DragMode dragMode)
 {
     for (auto& object : mObjects)
     {
@@ -553,14 +605,16 @@ void CSVRender::Cell::selectInsideCube(const osg::Vec3d& pointA, const osg::Vec3
     mSelectionMarker->updateSelectionMarker();
 }
 
-void CSVRender::Cell::selectWithinDistance(const osg::Vec3d& point, float distance, DragMode dragMode)
+void CSVRender::Cell::selectWithinDistance(const vsg::dvec3& point, float distance, DragMode dragMode)
 {
     for (auto& object : mObjects)
     {
         if (dragMode == DragMode_Select_Only)
             object.second->setSelected(false);
 
-        float distanceFromObject = (point - object.second->getPosition().asVec3()).length();
+        const ESM::Position position = object.second->getPosition();
+        const float distanceFromObject
+            = static_cast<float>(vsg::length(point - vsg::dvec3(position.pos[0], position.pos[1], position.pos[2])));
         if (distanceFromObject < distance)
             handleSelectDrag(object.second, dragMode);
     }
@@ -579,7 +633,7 @@ void CSVRender::Cell::setCellArrows(int mask)
         if (enable != (mCellArrows[i].get() != nullptr))
         {
             if (enable)
-                mCellArrows[i] = std::make_unique<CellArrow>(mCellNode, direction, mCoordinates);
+                mCellArrows[i] = std::make_unique<CellArrow>(mHost, *mCellNode, direction, mCoordinates);
             else
                 mCellArrows[i].reset(nullptr);
         }
@@ -601,7 +655,7 @@ void CSVRender::Cell::setCellMarker()
 
     if (!isInteriorCell)
     {
-        mCellMarker = std::make_unique<CellMarker>(mCellNode, mCoordinates, cellExists);
+        mCellMarker = std::make_unique<CellMarker>(mHost, *mCellNode, mCoordinates, cellExists);
     }
 }
 
@@ -615,9 +669,9 @@ bool CSVRender::Cell::isDeleted() const
     return mDeleted;
 }
 
-osg::ref_ptr<CSVRender::TagBase> CSVRender::Cell::getSnapTarget(unsigned int elementMask) const
+vsg::ref_ptr<CSVRender::TagBase> CSVRender::Cell::getSnapTarget(unsigned int elementMask) const
 {
-    osg::ref_ptr<TagBase> result;
+    vsg::ref_ptr<TagBase> result;
 
     if (elementMask & Mask_Reference)
         for (auto& obj : mObjects)
@@ -635,7 +689,7 @@ void CSVRender::Cell::selectFromGroup(const std::vector<std::string>& group)
         {
             if (objectName == object->getReferenceId())
             {
-                object->setSelected(true, osg::Vec4f(1, 0, 1, 1));
+                object->setSelected(true, vsg::vec4(1, 0, 1, 1));
                 mSelectionMarker->addToSelectionHistory(object->getReferenceId(), false);
             }
         }
@@ -646,21 +700,18 @@ void CSVRender::Cell::selectFromGroup(const std::vector<std::string>& group)
 void CSVRender::Cell::unhideAll()
 {
     for (const auto& [_, object] : mObjects)
-    {
-        osg::ref_ptr<osg::Group> rootNode = object->getRootNode();
-        if (rootNode->getNodeMask() == Mask_Hidden)
-            rootNode->setNodeMask(Mask_Reference);
-    }
+        object->setHidden(false);
 }
 
-std::vector<osg::ref_ptr<CSVRender::TagBase>> CSVRender::Cell::getSelection(unsigned int elementMask) const
+std::vector<vsg::ref_ptr<CSVRender::TagBase>> CSVRender::Cell::getSelection(unsigned int elementMask) const
 {
-    std::vector<osg::ref_ptr<TagBase>> result;
+    std::vector<vsg::ref_ptr<TagBase>> result;
 
     if (elementMask & Mask_Reference)
         for (std::map<std::string, Object*>::const_iterator iter(mObjects.begin()); iter != mObjects.end(); ++iter)
             if (iter->second->getSelected())
                 result.push_back(iter->second->getTag());
+
     if (mPathgrid && elementMask & Mask_Pathgrid)
         if (mPathgrid->isSelected())
             result.emplace_back(mPathgrid->getTag());
@@ -668,9 +719,9 @@ std::vector<osg::ref_ptr<CSVRender::TagBase>> CSVRender::Cell::getSelection(unsi
     return result;
 }
 
-std::vector<osg::ref_ptr<CSVRender::TagBase>> CSVRender::Cell::getEdited(unsigned int elementMask) const
+std::vector<vsg::ref_ptr<CSVRender::TagBase>> CSVRender::Cell::getEdited(unsigned int elementMask) const
 {
-    std::vector<osg::ref_ptr<TagBase>> result;
+    std::vector<vsg::ref_ptr<TagBase>> result;
 
     if (elementMask & Mask_Reference)
         for (std::map<std::string, Object*>::const_iterator iter(mObjects.begin()); iter != mObjects.end(); ++iter)
@@ -694,6 +745,7 @@ void CSVRender::Cell::reset(unsigned int elementMask)
     if (elementMask & Mask_Reference)
         for (std::map<std::string, Object*>::const_iterator iter(mObjects.begin()); iter != mObjects.end(); ++iter)
             iter->second->reset();
+
     if (mPathgrid && elementMask & Mask_Pathgrid)
         mPathgrid->resetIndicators();
 }

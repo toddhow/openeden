@@ -1,8 +1,10 @@
 #ifndef OPENMW_COMPONENTS_SETTINGS_VALUES_H
 #define OPENMW_COMPONENTS_SETTINGS_VALUES_H
 
+#include "categories/bodies.hpp"
 #include "categories/camera.hpp"
 #include "categories/cells.hpp"
+#include "categories/face.hpp"
 #include "categories/fog.hpp"
 #include "categories/game.hpp"
 #include "categories/general.hpp"
@@ -16,16 +18,17 @@
 #include "categories/navigator.hpp"
 #include "categories/physics.hpp"
 #include "categories/postprocessing.hpp"
+#include "categories/rendering.hpp"
 #include "categories/saves.hpp"
 #include "categories/shaders.hpp"
 #include "categories/shadows.hpp"
 #include "categories/sound.hpp"
-#include "categories/stereo.hpp"
-#include "categories/stereoview.hpp"
 #include "categories/terrain.hpp"
 #include "categories/video.hpp"
+#include "categories/videomemory.hpp"
 #include "categories/water.hpp"
 #include "categories/windows.hpp"
+#include "categories/worldlod.hpp"
 #include "settingvalue.hpp"
 
 #include <cassert>
@@ -41,6 +44,10 @@ namespace Settings
         CameraCategory mCamera{ mIndex };
         CellsCategory mCells{ mIndex };
         TerrainCategory mTerrain{ mIndex };
+        WorldLodCategory mWorldLod{ mIndex };
+        VideoMemoryCategory mVideoMemory{ mIndex };
+        BodiesCategory mBodies{ mIndex };
+        FaceCategory mFace{ mIndex };
         FogCategory mFog{ mIndex };
         MapCategory mMap{ mIndex };
         GUICategory mGUI{ mIndex };
@@ -60,9 +67,8 @@ namespace Settings
         ModelsCategory mModels{ mIndex };
         GroundcoverCategory mGroundcover{ mIndex };
         LuaCategory mLua{ mIndex };
-        StereoCategory mStereo{ mIndex };
-        StereoViewCategory mStereoView{ mIndex };
         PostProcessingCategory mPostProcessing{ mIndex };
+        RenderingCategory mRendering{ mIndex };
     };
 
     class StaticValues
@@ -107,6 +113,26 @@ namespace Settings
     inline TerrainCategory& terrain()
     {
         return values().mTerrain;
+    }
+
+    inline WorldLodCategory& worldLod()
+    {
+        return values().mWorldLod;
+    }
+
+    inline VideoMemoryCategory& videoMemory()
+    {
+        return values().mVideoMemory;
+    }
+
+    inline BodiesCategory& bodies()
+    {
+        return values().mBodies;
+    }
+
+    inline FaceCategory& face()
+    {
+        return values().mFace;
     }
 
     inline FogCategory& fog()
@@ -204,19 +230,14 @@ namespace Settings
         return values().mLua;
     }
 
-    inline StereoCategory& stereo()
-    {
-        return values().mStereo;
-    }
-
-    inline StereoViewCategory& stereoView()
-    {
-        return values().mStereoView;
-    }
-
     inline PostProcessingCategory& postProcessing()
     {
         return values().mPostProcessing;
+    }
+
+    inline RenderingCategory& rendering()
+    {
+        return values().mRendering;
     }
 
     template <class T>

@@ -1,15 +1,17 @@
 #ifndef OPENMW_MWWORLD_PROJECTILEMANAGER_H
 #define OPENMW_MWWORLD_PROJECTILEMANAGER_H
 
+#include <optional>
+#include <set>
 #include <string>
 
-#include <osg/PositionAttitudeTransform>
-#include <osg/ref_ptr>
+#include <components/misc/vsgmath.hpp>
+
+#include <vsg/maths/quat.h>
+#include <vsg/maths/vec4.h>
 
 #include <components/esm3/effectlist.hpp>
 #include <components/vfs/pathutil.hpp>
-
-#include "../mwbase/soundmanager.hpp"
 
 #include "ptr.hpp"
 
@@ -23,21 +25,14 @@ namespace Loading
     class Listener;
 }
 
-namespace osg
-{
-    class Group;
-    class Quat;
-}
-
-namespace Resource
-{
-    class ResourceSystem;
-}
-
 namespace MWRender
 {
-    class EffectAnimationTime;
-    class RenderingManager;
+    class RenderManager;
+    struct ProjectileHandle;
+}
+namespace MWSound
+{
+    class Sound;
 }
 
 namespace MWWorld
@@ -46,15 +41,14 @@ namespace MWWorld
     class ProjectileManager
     {
     public:
-        ProjectileManager(osg::Group* parent, Resource::ResourceSystem* resourceSystem,
-            MWRender::RenderingManager* rendering, MWPhysics::PhysicsSystem* physics);
+        ProjectileManager(MWRender::RenderManager* rendering, MWPhysics::PhysicsSystem* physics);
 
         /// If caster is an actor, the actor's facing orientation is used. Otherwise fallbackDirection is used.
-        void launchMagicBolt(const ESM::RefId& spellId, const MWWorld::Ptr& caster, const osg::Vec3f& fallbackDirection,
+        void launchMagicBolt(const ESM::RefId& spellId, const MWWorld::Ptr& caster, const vsg::vec3& fallbackDirection,
             ESM::RefNum item);
 
-        void launchProjectile(const MWWorld::Ptr& actor, const MWWorld::ConstPtr& projectile, const osg::Vec3f& pos,
-            const osg::Quat& orient, const MWWorld::Ptr& bow, float speed, float attackStrength);
+        void launchProjectile(const MWWorld::Ptr& actor, const MWWorld::ConstPtr& projectile, const vsg::vec3& pos,
+            const vsg::dquat& orient, const MWWorld::Ptr& bow, float speed, float attackStrength);
 
         void updateCasters();
 
@@ -71,17 +65,13 @@ namespace MWWorld
         void saveLoaded(const ESM::ESMReader& reader);
 
     private:
-        osg::ref_ptr<osg::Group> mParent;
-        Resource::ResourceSystem* mResourceSystem;
-        MWRender::RenderingManager* mRendering;
+        MWRender::RenderManager* mRender;
         MWPhysics::PhysicsSystem* mPhysics;
         float mCleanupTimer;
 
         struct State
         {
-            osg::ref_ptr<osg::PositionAttitudeTransform> mNode;
-            std::shared_ptr<MWRender::EffectAnimationTime> mEffectAnimationTime;
-
+            std::shared_ptr<MWRender::ProjectileHandle> handle;
             ESM::RefNum mCaster;
             MWWorld::Ptr mCasterHandle;
 
@@ -110,7 +100,7 @@ namespace MWWorld
             // Refnum of the casting item
             ESM::RefNum mItem;
 
-            std::vector<MWBase::Sound*> mSounds;
+            std::vector<MWSound::Sound*> mSounds;
             std::set<ESM::RefId> mSoundIds;
         };
 
@@ -119,7 +109,7 @@ namespace MWWorld
             // RefID of the bow or crossbow the actor was using when this projectile was fired (may be empty)
             ESM::RefId mBowId;
 
-            osg::Vec3f mVelocity;
+            vsg::vec3 mVelocity;
             float mAttackStrength;
         };
 
@@ -133,9 +123,9 @@ namespace MWWorld
         void moveProjectiles(float dt);
         void moveMagicBolts(float dt);
 
-        void createModel(State& state, VFS::Path::NormalizedView model, const osg::Vec3f& pos, const osg::Quat& orient,
-            bool rotate, bool createLight, osg::Vec4 lightDiffuseColor, const std::string& texture = "");
-        void update(State& state, float duration);
+        void createModel(State& state, const std::string& model, const vsg::vec3& pos, const vsg::quat& orient,
+            bool rotate, std::optional<vsg::vec3> lightDiffuseColor = {}, std::optional<vsg::vec4> glowColor = {},
+            std::string texture = "");
 
         void operator=(const ProjectileManager&);
         ProjectileManager(const ProjectileManager&);

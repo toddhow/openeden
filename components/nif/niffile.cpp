@@ -7,6 +7,7 @@
 #include <array>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 
@@ -23,6 +24,41 @@
 
 namespace Nif
 {
+    namespace
+    {
+        // The rows are the versions the schema names (research note 0044, item 2). The user versions are read from
+        // the schema; tests still read the numbers from real files before asserting them.
+        constexpr std::array<VersionInfo, 8> sVersionTable = { {
+            { "Morrowind 4.0.0.0", NIFStream::generateVersion(4, 0, 0, 0), 0, 0, VersionSet::Morrowind },
+            { "Morrowind", NIFFile::VER_MW, 0, 0, VersionSet::Morrowind },
+            { "Oblivion", NIFFile::VER_OB, VersionInfo::sAnyUserVersion, 11, VersionSet::Any },
+            { "Fallout 3 and New Vegas", NIFFile::VER_BGS, 11, NIFFile::BETHVER_FO3, VersionSet::Any },
+            { "Skyrim LE", NIFFile::VER_BGS, 12, NIFFile::BETHVER_SKY, VersionSet::Any },
+            { "Skyrim SE", NIFFile::VER_BGS, 12, NIFFile::BETHVER_SSE, VersionSet::SkyrimSE },
+            { "Fallout 4", NIFFile::VER_BGS, 12, NIFFile::BETHVER_FO4, VersionSet::Any },
+            { "Fallout 76", NIFFile::VER_BGS, 12, NIFFile::BETHVER_F76, VersionSet::Any },
+        } };
+
+        bool isAllowedIn(VersionSet allowed, const VersionInfo& row)
+        {
+            return static_cast<std::uint8_t>(allowed) >= static_cast<std::uint8_t>(row.mFirstAllowedIn);
+        }
+    }
+
+    std::span<const VersionInfo> versionTable()
+    {
+        return sVersionTable;
+    }
+
+    const VersionInfo* findVersion(std::uint32_t version, std::uint32_t bethVersion)
+    {
+        for (const VersionInfo& row : sVersionTable)
+        {
+            if (row.mVersion == version && row.mBethVersion == bethVersion)
+                return &row;
+        }
+        return nullptr;
+    }
 
     Reader::Reader(NIFFile& file, const ToUTF8::StatelessUtf8Encoder* encoder)
         : mVersion(file.mVersion)
@@ -538,6 +574,17 @@ namespace Nif
 
     void Reader::parse(Files::IStreamPtr&& stream)
     {
+        parse(std::move(stream), getDefaultReadOptions());
+    }
+
+    void Reader::parse(Files::IStreamPtr&& stream, const ReadOptions& options)
+    {
+        parse(std::move(stream), options, nullptr);
+    }
+
+    void Reader::parse(Files::IStreamPtr&& stream, const ReadOptions& options, FileLayout* layout)
+    {
+        mOptions = options;
         const bool writeDebug = sWriteNifDebugLog;
         if (writeDebug)
             Log(Debug::Verbose) << "NIF Debug: Reading file: '" << mFilename << "'";
@@ -562,15 +609,17 @@ namespace Nif
         nif.read(mVersion);
         // 4.0.0.0 is an older, practically identical version of the format.
         // It's not used by Morrowind assets but Morrowind supports it.
-        static const std::array<uint32_t, 2> supportedVers = {
-            NIFStream::generateVersion(4, 0, 0, 0),
-            NIFFile::VER_MW,
-        };
-        const bool supportedVersion
-            = std::find(supportedVers.begin(), supportedVers.end(), mVersion) != supportedVers.end();
-
-        if (!supportedVersion && !sLoadUnsupportedFiles)
-            throw Nif::Exception("Unsupported NIF version: " + versionToString(mVersion), mFilename);
+        // The file version is checked here against the allowed rows; the stream version, which is read later, is
+        // checked after the Bethesda header.
+        if (mOptions.mAllowedVersions != VersionSet::Any)
+        {
+            const bool supportedVersion
+                = std::any_of(sVersionTable.begin(), sVersionTable.end(), [&](const VersionInfo& row) {
+                      return row.mVersion == mVersion && isAllowedIn(mOptions.mAllowedVersions, row);
+                  });
+            if (!supportedVersion)
+                throw Nif::Exception("Unsupported NIF version: " + versionToString(mVersion), mFilename);
+        }
 
         const bool hasEndianness = mVersion >= NIFStream::generateVersion(20, 0, 0, 4);
         const bool hasUserVersion = mVersion >= NIFStream::generateVersion(10, 0, 1, 8);
@@ -602,6 +651,8 @@ namespace Nif
 
         const std::uint32_t recordsCount = nif.get<std::uint32_t>();
 
+        // A record takes at least one byte: a larger count cannot be true and must not reserve memory.
+        nif.ensureFits(recordsCount);
         mRecords.reserve(recordsCount);
 
         // Bethesda stream header
@@ -626,6 +677,20 @@ namespace Nif
                 nif.getExportString(); // Export script
                 if (mBethVersion >= 103)
                     nif.getExportString(); // Max file path
+            }
+        }
+
+        if (mOptions.mAllowedVersions != VersionSet::Any)
+        {
+            const VersionInfo* row = findVersion(mVersion, mBethVersion);
+            const bool supportedRow = row != nullptr && isAllowedIn(mOptions.mAllowedVersions, *row)
+                && (!mOptions.mStrict || row->mUserVersion == VersionInfo::sAnyUserVersion
+                    || row->mUserVersion == mUserVersion);
+            if (!supportedRow)
+            {
+                throw Nif::Exception("Unsupported NIF version: " + versionToString(mVersion) + ", user version "
+                        + std::to_string(mUserVersion) + ", stream version " + std::to_string(mBethVersion),
+                    mFilename);
             }
         }
 
@@ -663,6 +728,8 @@ namespace Nif
             std::uint32_t stringNum, maxStringLength;
             nif.read(stringNum);
             nif.read(maxStringLength);
+            // A string takes at least its four byte length.
+            nif.ensureFits(static_cast<std::size_t>(stringNum) * sizeof(std::uint32_t));
             nif.getSizedStrings(mStrings, stringNum);
         }
 
@@ -672,9 +739,18 @@ namespace Nif
             nif.readVector(groups, nif.get<std::uint32_t>());
         }
 
+        if (layout != nullptr)
+        {
+            layout->mHeaderEnd = static_cast<std::uint64_t>(nif.tell());
+            layout->mRecords.reserve(recordsCount);
+        }
+
         for (std::size_t i = 0; i < recordsCount; i++)
         {
             std::unique_ptr<Record> r;
+            RecordSpan span;
+            if (layout != nullptr)
+                span.mBegin = static_cast<std::uint64_t>(nif.tell());
 
             std::string rec = hasRecTypeListings ? recTypes.at(recTypeIndices[i]) : nif.get<std::string>();
             if (rec.empty())
@@ -702,9 +778,20 @@ namespace Nif
             assert(r->mRecordType != RC_MISSING);
             r->mRecordName = std::move(rec);
             r->mRecordIndex = static_cast<unsigned>(i);
+            if (layout != nullptr)
+                span.mBodyBegin = static_cast<std::uint64_t>(nif.tell());
             r->read(&nif);
+            if (layout != nullptr)
+            {
+                span.mIndex = static_cast<std::uint32_t>(i);
+                span.mEnd = static_cast<std::uint64_t>(nif.tell());
+                layout->mRecords.push_back(span);
+            }
             mRecords.push_back(std::move(r));
         }
+
+        if (layout != nullptr)
+            layout->mFooterBegin = static_cast<std::uint64_t>(nif.tell());
 
         // Determine which records are roots
         const std::uint32_t rootsCount = nif.get<uint32_t>();
@@ -735,12 +822,24 @@ namespace Nif
         mUseSkinning = skinning;
     }
 
-    std::atomic_bool Reader::sLoadUnsupportedFiles = false;
     std::atomic_bool Reader::sWriteNifDebugLog = false;
 
-    void Reader::setLoadUnsupportedFiles(bool load)
+    namespace
     {
-        sLoadUnsupportedFiles = load;
+        std::mutex sDefaultOptionsMutex;
+        ReadOptions sDefaultOptions;
+    }
+
+    void Reader::setDefaultReadOptions(const ReadOptions& options)
+    {
+        const std::lock_guard<std::mutex> lock(sDefaultOptionsMutex);
+        sDefaultOptions = options;
+    }
+
+    ReadOptions Reader::getDefaultReadOptions()
+    {
+        const std::lock_guard<std::mutex> lock(sDefaultOptionsMutex);
+        return sDefaultOptions;
     }
 
     void Reader::setWriteNifDebugLog(bool value)

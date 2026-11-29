@@ -10,13 +10,16 @@
 #include <components/esm3/loadgmst.hpp>
 #include <components/esm3/loadmgef.hpp>
 #include <components/misc/resourcehelpers.hpp>
+#include <components/misc/vsgmath.hpp>
 #include <components/resource/resourcesystem.hpp>
+#include <components/settings/settings.hpp>
 #include <components/settings/values.hpp>
 
 #include "../mwbase/environment.hpp"
 #include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
 
+#include "../mwworld/cellstore.hpp"
 #include "../mwworld/class.hpp"
 #include "../mwworld/esmstore.hpp"
 #include "../mwworld/worldmodel.hpp"
@@ -32,7 +35,7 @@
 
 namespace MWGui
 {
-    HUD::HUD(CustomMarkerCollection& customMarkers, DragAndDrop* dragAndDrop, MWRender::LocalMap* localMapRender)
+    HUD::HUD(CustomMarkerCollection& customMarkers, DragAndDrop* dragAndDrop, MWRender::Map* localMapRender)
         : WindowBase("openmw_hud.layout")
         , LocalMapBase(customMarkers, localMapRender, Settings::map().mLocalMapHudFogOfWar)
         , mDragAndDrop(dragAndDrop)
@@ -293,6 +296,7 @@ namespace MWGui
     void HUD::onFrame(float dt)
     {
         LocalMapBase::onFrame(dt);
+        updateReplacedParts();
 
         mCellNameTimer -= dt;
         mWeaponSpellTimer -= dt;
@@ -321,7 +325,7 @@ namespace MWGui
 
         if (mIsDrowning)
         {
-            mDrowningFlashTheta += dt * osg::PIf * 2;
+            mDrowningFlashTheta += dt * Misc::VsgMath::PIf * 2;
 
             float intensity = (cos(mDrowningFlashTheta) + 2.0f) / 3.0f;
 
@@ -494,7 +498,7 @@ namespace MWGui
 
     void HUD::setSneakVisible(bool visible)
     {
-        mSneakBox->setVisible(visible);
+        mSneakBox->setVisible(visible && !mReplaced.mSneak); // task 0244
         updatePositions();
     }
 
@@ -506,7 +510,8 @@ namespace MWGui
 
     void HUD::setMinimapVisible(bool visible)
     {
-        mMinimapBox->setVisible(visible);
+        mMinimapWanted = visible;
+        mMinimapBox->setVisible(visible && !mReplaced.mMinimap); // task 0244
         updatePositions();
     }
 
@@ -569,8 +574,74 @@ namespace MWGui
             mEnemyHealth->setAlpha(std::clamp(mEnemyHealthTimer / fNPCHealthBarFade, 0.f, 1.f));
     }
 
+    void HUD::updateReplacedParts()
+    {
+        // Nothing here runs unless both settings are on or something was hidden before, so a session without the
+        // neutral combat HUD (Morrowind, or the settings off) costs two setting reads a frame.
+        const bool wanted = Settings::game().mNeutralCombat.get() && Settings::gui().mRmlui.get();
+        if (!wanted && !mReplaced.any())
+            return;
+        bool neutral = false;
+        if (wanted)
+        {
+            const MWWorld::Ptr player = MWMechanics::getPlayer();
+            neutral = !player.isEmpty() && player.isInCell() && player.getCell()->isNeutral();
+        }
+        // Task 0361d: these three default to true in the pack's manifest (`extension.json`); the engine does not see
+        // manifest defaults, so the same default is repeated here. Task 0244: the pack's own settings (the pack reads
+        // them from [extension.skyrimse]; the engine only needs to know which Morrowind pieces its HUD style replaces).
+        const bool hudStyle = wanted && Settings::Manager::getOrDefault<bool>("hud style", "extension.skyrimse", true);
+        const bool sneakEye = hudStyle && Settings::Manager::getOrDefault<bool>("sneak", "extension.skyrimse", true);
+        const bool compass = hudStyle && Settings::Manager::getOrDefault<bool>("map", "extension.skyrimse", true);
+        const ReplacedHudParts now = replacedHudParts(neutral, wanted, wanted, hudStyle, sneakEye, compass);
+
+        // Parts that stop being replaced (a save of another game was loaded) come back.
+        if (mReplaced.mStats && !now.mStats)
+            setHmsVisible(true);
+        if (mReplaced.mWeaponSpell && !now.mWeaponSpell)
+        {
+            setWeapVisible(true);
+            setSpellVisible(true);
+        }
+        if (mReplaced.mCrosshair && !now.mCrosshair)
+            mCrosshair->setVisible(Settings::hud().mCrosshair);
+        if (mReplaced.mMinimap && !now.mMinimap)
+        {
+            mReplaced = now;
+            setMinimapVisible(mMinimapWanted);
+        }
+        mReplaced = now;
+
+        if (mReplaced.mStats && mHealth->getVisible())
+            setHmsVisible(false);
+        if (mReplaced.mWeaponSpell)
+        {
+            if (mWeapBox->getVisible())
+                setWeapVisible(false);
+            if (mSpellBox->getVisible())
+                setSpellVisible(false);
+            mWeaponSpellBox->setVisible(false); // the name that pops up when a weapon or spell is selected
+        }
+        if (mReplaced.mSneak && mSneakBox->getVisible())
+            mSneakBox->setVisible(false);
+        if (mReplaced.mMinimap && mMinimapBox->getVisible())
+        {
+            mMinimapBox->setVisible(false);
+            updatePositions();
+        }
+        if (mReplaced.mCrosshair && mCrosshair->getVisible())
+            mCrosshair->setVisible(false); // WindowManager::showCrosshair shows it again on a mode change
+        if (mReplaced.mEnemy && mEnemyHealth->getVisible())
+        {
+            mEnemyHealth->setVisible(false);
+            mWeaponSpellBox->setPosition(mWeaponSpellBox->getPosition() + MyGUI::IntPoint(0, 20));
+        }
+    }
+
     void HUD::setEnemy(const MWWorld::Ptr& enemy)
     {
+        if (mReplaced.mEnemy)
+            return;
         mEnemyActor = enemy.getCellRef().getRefNum();
         mEnemyHealthTimer = MWBase::Environment::get()
                                 .getESMStore()
@@ -605,8 +676,6 @@ namespace MWGui
         mWeapBox->setUserData(MyGUI::Any::Null);
         mSpellBox->clearUserStrings();
         mSpellBox->setUserData(MyGUI::Any::Null);
-
-        mActiveCell = nullptr;
     }
 
     void HUD::customMarkerCreated(MyGUI::Widget* marker)

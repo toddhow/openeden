@@ -2,8 +2,10 @@
 #define GAME_MWWORLD_CELLSTORE_H
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,6 +20,8 @@
 #include <components/esm/refid.hpp>
 #include <components/esm3/fogstate.hpp>
 #include <components/misc/tuplemeta.hpp>
+
+#include <openeden/game/world_model.hpp>
 
 #include "ptr.hpp"
 #include "timestamp.hpp"
@@ -87,6 +91,7 @@ namespace MWWorld
 {
     class ESMStore;
     struct CellStoreImp;
+    struct NeutralBase;
 
     using CellStoreTuple = std::tuple<CellRefList<ESM::Activator>, CellRefList<ESM::Potion>,
         CellRefList<ESM::Apparatus>, CellRefList<ESM::Armor>, CellRefList<ESM::Book>, CellRefList<ESM::Clothing>,
@@ -100,7 +105,10 @@ namespace MWWorld
         CellRefList<ESM4::Container>, CellRefList<ESM4::Door>, CellRefList<ESM4::Flora>, CellRefList<ESM4::Ingredient>,
         CellRefList<ESM4::ItemMod>, CellRefList<ESM4::Terminal>, CellRefList<ESM4::Tree>, CellRefList<ESM4::MiscItem>,
         CellRefList<ESM4::MovableStatic>, CellRefList<ESM4::Weapon>, CellRefList<ESM4::Furniture>,
-        CellRefList<ESM4::Creature>, CellRefList<ESM4::Npc>, CellRefList<ESM4::StaticCollection>>;
+        CellRefList<ESM4::Creature>, CellRefList<ESM4::Npc>, CellRefList<ESM4::StaticCollection>,
+
+        // Task 0109 (neutral world, stage N3a-3): the objects of a cell a game pack handed over.
+        CellRefList<NeutralBase>>;
 
     /// \brief Mutable state of a cell
     class CellStore
@@ -199,6 +207,71 @@ namespace MWWorld
 
         void load();
         ///< Load references from content file.
+
+        /// Task 0109 (neutral world, stage N3a-3): makes this cell the engine's form of a neutral cell. The snapshot
+        /// is copied (the store that built it may drop it at its next request); the next load() turns each of its
+        /// objects into a LiveCellRef<NeutralBase> whose base is already in the ESMStore's Store<NeutralBase>
+        /// (WorldModel puts it there). Call before load(); a cell that already loaded is refused (false).
+        bool setNeutralCell(std::string gameId, const openeden::sdk::game::WorldCell& cell);
+
+        /// The snapshot setNeutralCell copied; null for a cell that is not neutral.
+        const openeden::sdk::game::WorldCell* neutralCell() const { return mNeutralCell.get(); }
+
+        /// The game id setNeutralCell was given; empty for a cell that is not neutral.
+        const std::string& neutralGameId() const { return mNeutralGameId; }
+
+        /// Task 0115: the placement of this neutral cell with that id (the snapshot's objects are in ascending id
+        /// order, so a binary search); null for an unknown id or a cell that is not neutral.
+        const openeden::sdk::game::WorldObject* neutralObject(openeden::sdk::game::WorldId placement) const;
+
+        /// Task 0177 (neutral saves): visits the cell's neutral references (a loaded cell; nothing otherwise). The
+        /// const form does not mark the cell as having state; the second form is for restoring a save.
+        void forEachNeutralRef(const std::function<void(const LiveCellRef<NeutralBase>&)>& visitor) const;
+        void forEachNeutralRefMutable(const std::function<void(LiveCellRef<NeutralBase>&)>& visitor);
+
+        /// Task 0274: whether the cell holds an enabled actor that a script created (see neutralkeepcell.hpp).
+        bool holdsLiveCreatedNeutralActor() const;
+
+        /// Task 0286: the neutral references this cell OWNS (its pack's placements) as Ptrs of the cell each one stands
+        /// in now: a placement that was moved into another cell comes with that cell. A loaded cell; nothing otherwise.
+        void forEachNeutralPtr(const std::function<void(const Ptr&)>& visitor);
+
+        /// Task 0286: whether an enabled, living neutral ACTOR that belongs to another cell was moved into this one (a
+        /// scripted move or a scene's travel). Such a cell stays loaded after the player's grid leaves it, as one that
+        /// holds an actor a script created does (neutralkeepcell.hpp).
+        bool holdsMovedHereNeutralActor() const;
+
+        /// Task 0286: the cell that owns `ref` (the cell of the pack's record): the cell it was moved here from when it
+        /// was moved into this one, else this cell.
+        const CellStore* originOf(const LiveCellRefBase* ref) const;
+
+        /// Whether this cell came from a game pack's neutral world (setNeutralCell).
+        bool isNeutral() const { return mNeutralCell != nullptr; }
+
+        /// Task 0202: puts an object a script created (PlaceAtMe) into this loaded neutral cell: a reference for it
+        /// (its
+        /// base is already in the ESMStore's Store<NeutralBase>), the description appended to the snapshot (a created
+        /// id
+        /// is above every placement of the pack, so the ids stay ascending) and the id remembered as created. With
+        /// `startDisabled` the reference starts disabled, so that World::enable adds it to the scene. Null with `error`
+        /// for a cell that is not neutral or not loaded, an id that is not above the last one, or a value the engine
+        /// cannot hold.
+        LiveCellRef<NeutralBase>* insertNeutralCreated(
+            const openeden::sdk::game::WorldObject& object, bool startDisabled, std::string& error);
+
+        /// Whether the placement was created by a script (insertNeutralCreated).
+        bool isNeutralCreated(openeden::sdk::game::WorldId placement) const
+        {
+            return mNeutralCreated.count(placement) != 0;
+        }
+
+        /// What the last load() of a neutral cell made: objects turned into references, by kind, and objects left out
+        /// (no base in the store, a value the engine cannot hold). Zero for a cell that is not neutral.
+        std::size_t neutralLoaded() const { return mNeutralLoaded; }
+        std::size_t neutralSkipped() const { return mNeutralSkipped; }
+        /// References loaded as disabled (the object's `initiallyDisabled`, e.g. an XESP-gated placement). They are in
+        /// the cell but the scene's insert skips disabled objects, so they are not among the inserted ones (task 0109).
+        std::size_t neutralDisabled() const { return mNeutralDisabled; }
 
         void preload();
         ///< Build ID list from content file.
@@ -349,6 +422,14 @@ namespace MWWorld
         std::unique_ptr<ESM::FogState> mFogState;
 
         MWWorld::Cell mCellVariant;
+
+        // Task 0109: the snapshot of a neutral cell and the game it came from (null/empty for every other cell).
+        std::unique_ptr<openeden::sdk::game::WorldCell> mNeutralCell;
+        std::string mNeutralGameId;
+        std::set<openeden::sdk::game::WorldId> mNeutralCreated; // task 0202
+        std::size_t mNeutralLoaded = 0;
+        std::size_t mNeutralSkipped = 0;
+        std::size_t mNeutralDisabled = 0;
         State mState;
         bool mHasState;
         std::vector<ESM::RefId> mIds;
@@ -419,6 +500,7 @@ namespace MWWorld
 
         void loadRefs(const ESM::Cell& cell, std::map<ESM::RefNum, ESM::RefId>& refNumToID);
         void loadRefs(const ESM4::Cell& cell, std::map<ESM::RefNum, ESM::RefId>& refNumToID);
+        void loadNeutralRefs();
 
         void loadRefs();
 

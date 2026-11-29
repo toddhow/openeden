@@ -42,12 +42,15 @@ QWidget* CSVDoc::StartupDialogue::createButtons()
 
     /// \todo add icons
     QPushButton* loadDocument = addButton("Edit A Content File", ":startup/edit-content");
+    mLoadDocument = loadDocument;
     connect(loadDocument, &QPushButton::clicked, this, &StartupDialogue::loadDocument);
 
     QPushButton* createAddon = addButton("Create A New Addon", ":startup/create-addon");
+    mCreateAddon = createAddon;
     connect(createAddon, &QPushButton::clicked, this, &StartupDialogue::createAddon);
 
     QPushButton* createGame = addButton("Create A New Game", ":startup/create-game");
+    mCreateGame = createGame;
     connect(createGame, &QPushButton::clicked, this, &StartupDialogue::createGame);
 
     for (int i = 0; i < 3; ++i)
@@ -85,6 +88,13 @@ QWidget* CSVDoc::StartupDialogue::createTools()
 
     layout->addWidget(config);
 
+    // Task 0173: shown only when the session's game pack is not Morrowind (setGamePack)
+    mBrowseWorld = new QPushButton(tr("Browse the world"), widget);
+    mBrowseWorld->setSizePolicy(QSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed));
+    mBrowseWorld->setVisible(false);
+    layout->addWidget(mBrowseWorld);
+    connect(mBrowseWorld, &QPushButton::clicked, this, &StartupDialogue::browseWorld);
+
     layout->addWidget(new QWidget, 1); // dummy widget; stops buttons from taking all the space
 
     widget->setLayout(layout);
@@ -98,7 +108,7 @@ CSVDoc::StartupDialogue::StartupDialogue()
     : mWidth(0)
     , mColumn(2)
 {
-    setWindowTitle("OpenMW-CS");
+    setWindowTitle("Eden Studio");
 
     QVBoxLayout* layout = new QVBoxLayout(this);
 
@@ -110,7 +120,7 @@ CSVDoc::StartupDialogue::StartupDialogue()
     /// \todo remove this label once we are feature complete and convinced that this thing is
     /// working properly.
     QLabel* warning = new QLabel(
-        "<font color=Red>WARNING: OpenMW-CS is in alpha stage.<p>The editor is not feature complete and not "
+        "<font color=Red>WARNING: Eden Studio is in alpha stage.<p>The editor is not feature complete and not "
         "sufficiently tested.<br>In theory your data should be safe. But we strongly advise to make backups regularly "
         "if you are working with live data.</font color>");
 
@@ -128,4 +138,21 @@ CSVDoc::StartupDialogue::StartupDialogue()
     QRect scr = QGuiApplication::primaryScreen()->geometry();
     QRect rect = geometry();
     move(scr.center().x() - rect.center().x(), scr.center().y() - rect.center().y());
+}
+
+void CSVDoc::StartupDialogue::setGamePack(const QString& name, bool worldAvailable)
+{
+    setWindowTitle(tr("Eden Studio - %1").arg(name));
+    const QString reason = tr("This game pack has no record editor yet");
+    for (QPushButton* button : { mLoadDocument, mCreateAddon, mCreateGame })
+    {
+        if (button == nullptr)
+            continue;
+        button->setEnabled(false);
+        button->setToolTip(reason);
+    }
+    mBrowseWorld->setVisible(true);
+    mBrowseWorld->setEnabled(worldAvailable);
+    mBrowseWorld->setToolTip(worldAvailable ? tr("Open a cell of the world of %1").arg(name)
+                                            : tr("%1 registered no world: see the Output Log").arg(name));
 }

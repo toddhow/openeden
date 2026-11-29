@@ -8,15 +8,8 @@
 #include "../mwscript/locals.hpp"
 #include "../mwworld/customdata.hpp"
 
-#include <osg/ref_ptr>
-
 #include <memory>
 #include <string>
-
-namespace SceneUtil
-{
-    class PositionAttitudeTransform;
-}
 
 namespace ESM
 {
@@ -43,8 +36,6 @@ namespace MWWorld
 
     class RefData
     {
-        osg::ref_ptr<SceneUtil::PositionAttitudeTransform> mBaseNode;
-
         MWScript::Locals mLocals;
         std::shared_ptr<MWLua::LocalScripts> mLuaScripts;
         ESM::Position mPosition;
@@ -93,15 +84,6 @@ namespace MWWorld
 
         RefData& operator=(const RefData& refData);
         RefData& operator=(RefData&& other);
-
-        /// Return base node (can be a null pointer).
-        SceneUtil::PositionAttitudeTransform* getBaseNode();
-
-        /// Return base node (can be a null pointer).
-        const SceneUtil::PositionAttitudeTransform* getBaseNode() const;
-
-        /// Set base node (can be a null pointer).
-        void setBaseNode(osg::ref_ptr<SceneUtil::PositionAttitudeTransform> base);
 
         void setLocals(const ESM::Script& script);
 

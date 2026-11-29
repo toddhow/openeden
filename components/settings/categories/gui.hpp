@@ -4,10 +4,6 @@
 #include <components/settings/sanitizerimpl.hpp>
 #include <components/settings/settingvalue.hpp>
 
-#include <osg/Math>
-#include <osg/Vec2f>
-#include <osg/Vec3f>
-
 #include <MyGUI_Colour.h>
 
 #include <string_view>
@@ -30,6 +26,15 @@ namespace Settings
         SettingValue<bool> mWerewolfOverlay{ mIndex, "GUI", "werewolf overlay" };
         SettingValue<MyGUI::Colour> mColorBackgroundOwned{ mIndex, "GUI", "color background owned" };
         SettingValue<MyGUI::Colour> mColorCrosshairOwned{ mIndex, "GUI", "color crosshair owned" };
+        SettingValue<bool> mRmlui{ mIndex, "GUI", "rmlui" };
+        SettingValue<std::string> mRmluiTheme{ mIndex, "GUI", "rmlui theme" };
+        SettingValue<std::string> mRmluiThemeVariants{ mIndex, "GUI", "rmlui theme variants" };
+        SettingValue<float> mRmluiThemeReloadInterval{ mIndex, "GUI", "rmlui theme reload interval",
+            makeClampSanitizerFloat(0, 3600) };
+        SettingValue<bool> mRmluiDebugPanel{ mIndex, "GUI", "rmlui debug panel" };
+        SettingValue<std::string> mRmluiFocusButton{ mIndex, "GUI", "rmlui focus button" };
+        SettingValue<std::string> mRmluiFocusKey{ mIndex, "GUI", "rmlui focus key" };
+        SettingValue<bool> mRenderingOverlay{ mIndex, "GUI", "rendering overlay" };
         SettingValue<bool> mKeyboardNavigation{ mIndex, "GUI", "keyboard navigation" };
         SettingValue<bool> mColorTopicEnable{ mIndex, "GUI", "color topic enable" };
         SettingValue<MyGUI::Colour> mColorTopicSpecific{ mIndex, "GUI", "color topic specific" };

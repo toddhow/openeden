@@ -1,5 +1,7 @@
 #include "cellstore.hpp"
 #include "magiceffects.hpp"
+#include "neutralcell.hpp"
+#include "neutralstore.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -41,7 +43,6 @@
 #include <components/esm3/npcstate.hpp>
 #include <components/esm3/objectstate.hpp>
 #include <components/esm3/readerscache.hpp>
-
 #include <components/esm4/loadachr.hpp>
 #include <components/esm4/loadacti.hpp>
 #include <components/esm4/loadalch.hpp>
@@ -78,8 +79,8 @@
 #include "../mwbase/world.hpp"
 
 #include "../mwmechanics/creaturestats.hpp"
-#include "../mwmechanics/recharge.hpp"
 #include "../mwmechanics/spellutil.hpp"
+#include "craftingrules.hpp"
 
 #include "class.hpp"
 #include "containerstore.hpp"
@@ -821,7 +822,7 @@ namespace MWWorld
 
     void CellStore::listRefs()
     {
-        ESM::visit([&](auto&& cell) { listRefs(cell); }, mCellVariant);
+        listRefs(mCellVariant.getEsm3());
         std::sort(mIds.begin(), mIds.end());
     }
 
@@ -884,11 +885,170 @@ namespace MWWorld
         visitCell4ActorReferences(cell, mStore, mReaders, [&](const ESM4::ActorCharacter& ref) { loadRef(ref); });
     }
 
+    bool CellStore::setNeutralCell(std::string gameId, const openeden::sdk::game::WorldCell& cell)
+    {
+        if (mState == State_Loaded)
+            return false;
+        mNeutralCell = std::make_unique<openeden::sdk::game::WorldCell>(cell);
+        mNeutralGameId = std::move(gameId);
+        return true;
+    }
+
+    const openeden::sdk::game::WorldObject* CellStore::neutralObject(openeden::sdk::game::WorldId placement) const
+    {
+        if (mNeutralCell == nullptr)
+            return nullptr;
+        const auto& objects = mNeutralCell->objects;
+        const auto it = std::lower_bound(objects.begin(), objects.end(), placement,
+            [](const openeden::sdk::game::WorldObject& object, openeden::sdk::game::WorldId id) {
+                return object.id < id;
+            });
+        if (it == objects.end() || it->id != placement)
+            return nullptr;
+        return &*it;
+    }
+
+    void CellStore::forEachNeutralRef(const std::function<void(const LiveCellRef<NeutralBase>&)>& visitor) const
+    {
+        if (mState != State_Loaded)
+            return;
+        for (const LiveCellRef<NeutralBase>& live : get<NeutralBase>().mList)
+            visitor(live);
+    }
+
+    bool CellStore::holdsLiveCreatedNeutralActor() const
+    {
+        if (mNeutralCreated.empty())
+            return false;
+        bool found = false;
+        forEachNeutralRef([&](const LiveCellRef<NeutralBase>& live) {
+            if (found || mNeutralCreated.count(live.mRef.getRefNum().mIndex) == 0 || live.mBase == nullptr)
+                return;
+            if (live.mBase->mKind == openeden::sdk::game::ObjectKind::Actor && live.mData.isEnabled()
+                && live.mRef.getCount(false) != 0)
+                found = true;
+        });
+        return found;
+    }
+
+    void CellStore::forEachNeutralPtr(const std::function<void(const Ptr&)>& visitor)
+    {
+        if (mState != State_Loaded)
+            return;
+        for (LiveCellRef<NeutralBase>& live : get<NeutralBase>().mList)
+            visitor(getCurrentPtr(&live));
+    }
+
+    const CellStore* CellStore::originOf(const LiveCellRefBase* ref) const
+    {
+        const auto found = mMovedHere.find(const_cast<LiveCellRefBase*>(ref));
+        return found == mMovedHere.end() ? this : found->second;
+    }
+
+    bool CellStore::holdsMovedHereNeutralActor() const
+    {
+        for (const auto& [base, from] : mMovedHere)
+        {
+            if (base == nullptr || base->getType() != NeutralBase::sRecordId)
+                continue;
+            const auto* live = static_cast<const LiveCellRef<NeutralBase>*>(base);
+            if (live->mBase != nullptr && live->mBase->mKind == openeden::sdk::game::ObjectKind::Actor
+                && live->mData.isEnabled() && live->mRef.getCount(false) != 0)
+                return true;
+        }
+        return false;
+    }
+
+    void CellStore::forEachNeutralRefMutable(const std::function<void(LiveCellRef<NeutralBase>&)>& visitor)
+    {
+        if (mState != State_Loaded)
+            return;
+        for (LiveCellRef<NeutralBase>& live : get<NeutralBase>().mList)
+            visitor(live);
+    }
+
+    LiveCellRef<NeutralBase>* CellStore::insertNeutralCreated(
+        const openeden::sdk::game::WorldObject& object, bool startDisabled, std::string& error)
+    {
+        error.clear();
+        if (mNeutralCell == nullptr || mState != State_Loaded)
+        {
+            error = "the cell is not a loaded neutral cell";
+            return nullptr;
+        }
+        if (!mNeutralCell->objects.empty() && mNeutralCell->objects.back().id >= object.id)
+        {
+            error = "the id " + std::to_string(object.id) + " is not above the last placement of the cell";
+            return nullptr;
+        }
+        ESM::CellRef ref;
+        if (!makeNeutralCellRef(mNeutralGameId, object, ref, error))
+            return nullptr;
+        const NeutralBase* base = mStore.get<NeutralBase>().search(ref.mRefID);
+        if (base == nullptr)
+        {
+            error = "no base record " + ref.mRefID.toDebugString() + " for the created object";
+            return nullptr;
+        }
+        LiveCellRef<NeutralBase> live(ref, base);
+        if (startDisabled)
+            live.mData.disable();
+        CellRefList<NeutralBase>& list = get<NeutralBase>();
+        list.mList.push_back(std::move(live));
+        mNeutralCell->objects.push_back(object);
+        mNeutralCreated.insert(object.id);
+        mHasState = true;
+        // the merged list every visitor walks (CellStore::forEach) must see the new reference
+        requestMergedRefsUpdate();
+        return &list.mList.back();
+    }
+
+    void CellStore::loadNeutralRefs()
+    {
+        mNeutralLoaded = 0;
+        mNeutralSkipped = 0;
+        mNeutralDisabled = 0;
+        CellRefList<NeutralBase>& list = get<NeutralBase>();
+        const Store<NeutralBase>& bases = mStore.get<NeutralBase>();
+        for (const openeden::sdk::game::WorldObject& object : mNeutralCell->objects)
+        {
+            // Task 0250: an actor the pack's magic made (a summon, a raised corpse) is gone when the cell is rebuilt
+            if (object.kind == openeden::sdk::game::ObjectKind::Actor && mNeutralCreated.count(object.id) != 0)
+                continue;
+            std::string error;
+            ESM::CellRef ref;
+            if (!makeNeutralCellRef(mNeutralGameId, object, ref, error))
+            {
+                ++mNeutralSkipped;
+                Log(Debug::Warning) << "Neutral cell " << getCell()->getDescription() << ": " << error;
+                continue;
+            }
+            const NeutralBase* base = bases.search(ref.mRefID);
+            if (base == nullptr)
+            {
+                ++mNeutralSkipped;
+                Log(Debug::Warning) << "Neutral cell " << getCell()->getDescription() << ": no base record "
+                                    << ref.mRefID << " for placement " << object.id << " (dropping reference)";
+                continue;
+            }
+            LiveCellRef<NeutralBase> live(ref, base);
+            if (object.initiallyDisabled)
+            {
+                live.mData.disable();
+                ++mNeutralDisabled;
+            }
+            list.mList.push_back(std::move(live));
+            ++mNeutralLoaded;
+        }
+    }
+
     void CellStore::loadRefs()
     {
         std::map<ESM::RefNum, ESM::RefId> refNumToID; // used to detect refID modifications
 
-        ESM::visit([&](auto&& cell) { loadRefs(cell, refNumToID); }, mCellVariant);
+        loadRefs(mCellVariant.getEsm3(), refNumToID);
+        if (mNeutralCell != nullptr)
+            loadNeutralRefs();
 
         requestMergedRefsUpdate();
     }
@@ -1287,7 +1447,7 @@ namespace MWWorld
         }
         for (const auto& [item, charge] : mRechargingItems)
         {
-            MWMechanics::rechargeItem(item, charge, duration);
+            MWWorld::rechargeItemOverTime(item, charge, duration);
         }
     }
 

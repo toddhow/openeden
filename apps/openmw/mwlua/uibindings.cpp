@@ -10,6 +10,7 @@
 #include <components/lua_ui/util.hpp>
 
 #include <components/misc/strings/format.hpp>
+#include <components/misc/vsgmath.hpp>
 #include <components/settings/values.hpp>
 
 #include "context.hpp"
@@ -52,7 +53,10 @@ namespace MWLua
             { MWGui::GM_ClassCreate, "ChargenClassCreate" },
             { MWGui::GM_Review, "ChargenClassReview" },
             { MWGui::GM_Loading, "Loading" },
-            { MWGui::GM_LoadingWallpaper, "LoadingWallpaper" },
+            // Note, GM_Loading is used for wallpapers in vsgopenmw.
+            // Note, we don't run Lua scripts during MWState::LoadingScreen so the Loading/LoadingWallpaper modes should
+            // be irrelevant for the Lua API.
+            //{ MWGui::GM_LoadingWallpaper, "LoadingWallpaper" },
             { MWGui::GM_Jail, "Jail" },
             { MWGui::GM_QuickKeysMenu, "QuickKeysMenu" },
         };
@@ -221,16 +225,16 @@ namespace MWLua
             if (data.mPath.empty())
                 throw std::logic_error("Invalid texture path");
             sol::object offset = LuaUtil::getFieldOrNil(options, "offset");
-            if (offset.is<osg::Vec2f>())
-                data.mOffset = offset.as<osg::Vec2f>();
+            if (offset.is<vsg::vec2>())
+                data.mOffset = offset.as<vsg::vec2>();
             sol::object size = LuaUtil::getFieldOrNil(options, "size");
-            if (size.is<osg::Vec2f>())
-                data.mSize = size.as<osg::Vec2f>();
+            if (size.is<vsg::vec2>())
+                data.mSize = size.as<vsg::vec2>();
             return luaManager->uiResourceManager()->registerTexture(std::move(data));
         };
 
         api["screenSize"] = []() {
-            return osg::Vec2f(
+            return vsg::vec2(
                 static_cast<float>(Settings::video().mResolutionX), static_cast<float>(Settings::video().mResolutionY));
         };
 
@@ -244,7 +248,13 @@ namespace MWLua
             sol::table res(thisState, sol::create);
             int i = 1;
             for (MWGui::GuiMode m : windowManager->getGuiModeStack())
-                res[i++] = modeToName.at(m);
+            {
+                // openeden-vsg: vsgopenmw's GM_Video and GM_Settings were not GUI modes in OpenMW 0.51 and have no
+                // Lua name, so Lua sees the same stack as before.
+                auto it = modeToName.find(m);
+                if (it != modeToName.end())
+                    res[i++] = it->second;
+            }
             return res;
         };
         api["_setUiModeStack"]

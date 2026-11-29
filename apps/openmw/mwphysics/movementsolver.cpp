@@ -1,97 +1,100 @@
 #include "movementsolver.hpp"
 
-#include <BulletCollision/CollisionDispatch/btCollisionObject.h>
-#include <BulletCollision/CollisionDispatch/btCollisionWorld.h>
-#include <BulletCollision/CollisionShapes/btConvexShape.h>
+#include <Jolt/Jolt.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/CollisionDispatch.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/ShapeFilter.h>
 
+#include <components/debug/debuglog.hpp>
 #include <components/esm3/loadgmst.hpp>
+#include <components/inertialmotion/locomotionstate.hpp>
 #include <components/misc/convert.hpp>
+#include <components/settings/values.hpp>
 
 #include "../mwbase/environment.hpp"
 
+#include "../mwworld/class.hpp"
 #include "../mwworld/esmstore.hpp"
 
 #include "actor.hpp"
-#include "collisiontype.hpp"
 #include "constants.hpp"
-#include "contacttestwrapper.h"
+#include "joltfilters.hpp"
+#include "joltlayers.hpp"
 #include "object.hpp"
 #include "physicssystem.hpp"
 #include "projectile.hpp"
-#include "projectileconvexcallback.hpp"
 #include "stepper.hpp"
 #include "trace.h"
 
 #include <cmath>
+#include <cstdint>
 
 namespace MWPhysics
 {
-    static bool isActor(const btCollisionObject* obj)
+    static bool isActor(const JPH::Body* obj)
     {
         assert(obj);
-        return obj->getBroadphaseHandle()->m_collisionFilterGroup == CollisionType_Actor;
+        return obj->GetObjectLayer() == Layers::ACTOR;
     }
 
     namespace
     {
-        class ContactCollectionCallback : public btCollisionWorld::ContactResultCallback
+        // Collector that checks if there is anything in the way while switching to inShape
+        class ContactCollectionCallback : public JPH::CollideShapeCollector
         {
         public:
-            explicit ContactCollectionCallback(const btCollisionObject& me, const osg::Vec3f& velocity)
-                : mVelocity(Misc::Convert::toBullet(velocity))
+            explicit ContactCollectionCallback(const vsg::vec3& velocity)
+                : mVelocity(Misc::Convert::toJolt<JPH::Vec3>(velocity))
             {
-                m_collisionFilterGroup = me.getBroadphaseHandle()->m_collisionFilterGroup;
-                m_collisionFilterMask = me.getBroadphaseHandle()->m_collisionFilterMask & ~CollisionType_Projectile;
             }
 
-            btScalar addSingleResult(btManifoldPoint& contact, const btCollisionObjectWrapper* colObj0Wrap,
-                int /*partId0*/, int /*index0*/, const btCollisionObjectWrapper* colObj1Wrap, int /*partId1*/,
-                int /*index1*/) override
+            virtual void AddHit(const JPH::CollideShapeResult& inResult) override
             {
-                if (isActor(colObj0Wrap->getCollisionObject()) && isActor(colObj1Wrap->getCollisionObject()))
-                    return 0.0;
                 // ignore overlap if we're moving in the same direction as it would push us out (don't change this to
                 // >=, that would break detection when not moving)
-                if (contact.m_normalWorldOnB.dot(mVelocity) > 0.0)
-                    return 0.0;
-                auto delta = contact.m_normalWorldOnB * -contact.m_distance1;
+                JPH::Vec3 worldSpaceNormal = -inResult.mPenetrationAxis.Normalized();
+                if (worldSpaceNormal.Dot(mVelocity) > 0.0)
+                    return;
+
+                auto delta = worldSpaceNormal * inResult.mPenetrationDepth;
                 mContactSum += delta;
-                mMaxX = std::max(std::abs(delta.x()), mMaxX);
-                mMaxY = std::max(std::abs(delta.y()), mMaxY);
-                mMaxZ = std::max(std::abs(delta.z()), mMaxZ);
-                if (contact.m_distance1 < mDistance)
+                mMaxX = std::max(std::abs(delta.GetX()), mMaxX);
+                mMaxY = std::max(std::abs(delta.GetY()), mMaxY);
+                mMaxZ = std::max(std::abs(delta.GetZ()), mMaxZ);
+                if (-inResult.mPenetrationDepth < mDistance)
                 {
-                    mDistance = contact.m_distance1;
-                    mNormal = contact.m_normalWorldOnB;
+                    mDistance = -inResult.mPenetrationDepth;
+                    mNormal = worldSpaceNormal;
                     mDelta = delta;
-                    return mDistance;
                 }
-                else
-                {
-                    return 0.0;
-                }
+
+                // NOTE: don't call UpdateEarlyOutFraction here, every contact is needed to build the contact sum
             }
 
-            btScalar mMaxX = 0.0;
-            btScalar mMaxY = 0.0;
-            btScalar mMaxZ = 0.0;
-            btVector3 mContactSum{ 0.0, 0.0, 0.0 };
-            btVector3 mNormal{ 0.0, 0.0, 0.0 }; // points towards "me"
-            btVector3 mDelta{ 0.0, 0.0, 0.0 }; // points towards "me"
-            btScalar mDistance = 0.0; // negative or zero
+            float mMaxX = 0.0;
+            float mMaxY = 0.0;
+            float mMaxZ = 0.0;
+            JPH::Vec3 mContactSum{ 0.0, 0.0, 0.0 };
+            JPH::Vec3 mNormal{ 0.0, 0.0, 0.0 }; // points towards "me"
+            JPH::Vec3 mDelta{ 0.0, 0.0, 0.0 }; // points towards "me"
+            float mDistance = 0.0; // negative or zero
 
         protected:
-            btVector3 mVelocity;
+            JPH::Vec3 mVelocity;
         };
     }
 
-    osg::Vec3f MovementSolver::traceDown(const MWWorld::Ptr& ptr, const osg::Vec3f& position, Actor* actor,
-        btCollisionWorld* collisionWorld, float maxHeight)
+    vsg::vec3 MovementSolver::traceDown(const MWWorld::Ptr& ptr, const vsg::vec3& position, Actor* actor,
+        JPH::PhysicsSystem* physicsSystem, float maxHeight)
     {
-        osg::Vec3f offset = actor->getCollisionObjectPosition() - ptr.getRefData().getPosition().asVec3();
+        vsg::vec3 offset = actor->getCollisionObjectPosition() - ptr.getRefData().getPosition().asVec3();
 
         ActorTracer tracer;
-        tracer.findGround(actor, position + offset, position + offset - osg::Vec3f(0, 0, maxHeight), collisionWorld);
+        tracer.findGround(actor, position + offset, position + offset - vsg::vec3(0, 0, maxHeight), physicsSystem);
         if (tracer.mFraction >= 1.0f)
         {
             actor->setOnGround(false);
@@ -103,38 +106,51 @@ namespace MWPhysics
         // Check if we actually found a valid spawn point (use an infinitely thin ray this time).
         // Required for some broken door destinations in Morrowind.esm, where the spawn point
         // intersects with other geometry if the actor's base is taken into account
-        btVector3 from = Misc::Convert::toBullet(position);
-        btVector3 to = from - btVector3(0, 0, maxHeight);
+        JPH::RVec3 rayOrigin = Misc::Convert::toJolt<JPH::RVec3>(position);
+        JPH::RRayCast ray(rayOrigin, JPH::Vec3(0.0f, 0.0f, -maxHeight));
 
-        btCollisionWorld::ClosestRayResultCallback resultCallback1(from, to);
-        resultCallback1.m_collisionFilterGroup = CollisionType_AnyPhysical;
-        resultCallback1.m_collisionFilterMask = CollisionType_World | CollisionType_HeightMap;
+        const std::uint32_t broadPhaseMask = 1u << static_cast<std::uint32_t>(BroadPhaseLayers::WORLD.GetValue());
+        MaskedBroadPhaseLayerFilter broadphaseLayerFilter(broadPhaseMask);
+        MaskedObjectLayerFilter objectLayerFilter(Layers::WORLD | Layers::HEIGHTMAP);
 
-        collisionWorld->rayTest(from, to, resultCallback1);
-
-        if (resultCallback1.hasHit()
-            && ((Misc::Convert::toOsg(resultCallback1.m_hitPointWorld) - tracer.mEndPos + offset).length2() > 35 * 35
-                || !isWalkableSlope(tracer.mPlaneNormal)))
+        // Cast ray and return closest hit.
+        JPH::RayCastResult hit;
+        const bool rayHit
+            = physicsSystem->GetNarrowPhaseQuery().CastRay(ray, hit, broadphaseLayerFilter, objectLayerFilter);
+        if (rayHit)
         {
-            actor->setOnSlope(!isWalkableSlope(resultCallback1.m_hitNormalWorld));
-            return Misc::Convert::toOsg(resultCallback1.m_hitPointWorld) + osg::Vec3f(0.f, 0.f, sGroundOffset);
+            JPH::RVec3 hitPointWorld = ray.GetPointOnRay(hit.mFraction);
+            if ((vsg::length2(vsg::vec3(Misc::Convert::toOsg(hitPointWorld)) - tracer.mEndPos + offset) > 35 * 35
+                    || !isWalkableSlope(tracer.mPlaneNormal)))
+            {
+                JPH::BodyLockRead lock(physicsSystem->GetBodyLockInterface(), hit.mBodyID);
+                if (lock.Succeeded())
+                {
+                    const JPH::Body& hitBody = lock.GetBody();
+                    const JPH::Vec3 normal = hitBody.GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, hitPointWorld);
+                    actor->setOnSlope(!isWalkableSlope(vsg::vec3(Misc::Convert::toOsg(normal))));
+                    return vsg::vec3(Misc::Convert::toOsg(hitPointWorld)) + vsg::vec3(0.f, 0.f, sGroundOffset);
+                }
+            }
         }
 
         actor->setOnSlope(!isWalkableSlope(tracer.mPlaneNormal));
 
-        return tracer.mEndPos - offset + osg::Vec3f(0.f, 0.f, sGroundOffset);
+        return tracer.mEndPos - offset + vsg::vec3(0.f, 0.f, sGroundOffset);
     }
 
     void MovementSolver::move(
-        ActorFrameData& actor, float time, const btCollisionWorld* collisionWorld, const WorldFrameData& worldData)
+        ActorFrameData& actor, float time, const JPH::PhysicsSystem* physicsSystem, const WorldFrameData& worldData)
     {
+        const int collisionMask = actor.mCollisionMask;
+
         // Reset per-frame data
         actor.mWalkingOnWater = false;
         // Anything to collide with?
         if (actor.mSkipCollisionDetection)
         {
-            actor.mPosition += (osg::Quat(actor.mRotation.x(), osg::Vec3f(-1, 0, 0))
-                                   * osg::Quat(actor.mRotation.y(), osg::Vec3f(0, 0, -1)))
+            actor.mPosition += vsg::quat(Misc::VsgMath::makeRotateFromAxis(actor.mRotation.x, vsg::vec3(-1, 0, 0))
+                                   * Misc::VsgMath::makeRotateFromAxis(actor.mRotation.y, vsg::vec3(0, 0, -1)))
                 * actor.mMovement * time;
             return;
         }
@@ -144,49 +160,114 @@ namespace MWPhysics
         // own) for compatibility with vanilla assets, we have to derive this from the vertical half extent instead of
         // from internal hull translation if not for this hack, the "correct" collision hull position would be
         // physicActor->getScaledMeshTranslation()
-        actor.mPosition.z() += actor.mHalfExtentsZ; // vanilla-accurate
+        actor.mPosition.z += actor.mHalfExtentsZ; // vanilla-accurate
 
         float swimlevel = actor.mSwimLevel + actor.mHalfExtentsZ;
 
         ActorTracer tracer;
 
-        osg::Vec3f velocity;
+        vsg::vec3 velocity;
 
         // Dead and paralyzed actors underwater will float to the surface,
         // if the CharacterController tells us to do so
-        if (actor.mMovement.z() > 0 && actor.mInert && actor.mPosition.z() < swimlevel)
+        if (actor.mMovement.z > 0 && actor.mInert && actor.mPosition.z < swimlevel)
         {
-            velocity = osg::Vec3f(0, 0, 1) * 25;
+            velocity = vsg::vec3(0, 0, 1) * 25;
         }
-        else if (actor.mPosition.z() < swimlevel || actor.mFlying)
+        else if (actor.mPosition.z < swimlevel || actor.mFlying)
         {
-            velocity = (osg::Quat(actor.mRotation.x(), osg::Vec3f(-1, 0, 0))
-                           * osg::Quat(actor.mRotation.y(), osg::Vec3f(0, 0, -1)))
+            if (actor.mActor != nullptr)
+                actor.mActor->getLocomotionState().reset();
+            velocity = vsg::quat(Misc::VsgMath::makeRotateFromAxis(actor.mRotation.x, vsg::vec3(-1, 0, 0))
+                           * Misc::VsgMath::makeRotateFromAxis(actor.mRotation.y, vsg::vec3(0, 0, -1)))
                 * actor.mMovement;
         }
         else
         {
-            velocity = (osg::Quat(actor.mRotation.y(), osg::Vec3f(0, 0, -1))) * actor.mMovement;
+            velocity = vsg::quat(Misc::VsgMath::makeRotateFromAxis(actor.mRotation.y, vsg::vec3(0, 0, -1)))
+                * actor.mMovement;
 
-            if ((velocity.z() > 0.f && actor.mIsOnGround && !actor.mIsOnSlope)
-                || (velocity.z() > 0.f && velocity.z() + actor.mInertia.z() <= -velocity.z() && actor.mIsOnSlope))
-                actor.mInertia = velocity;
-            else if (!actor.mIsOnGround || actor.mIsOnSlope)
-                velocity = velocity + actor.mInertia;
+            const std::string& inertialSetting = Settings::values().mGame.mInertialLocomotion.get();
+            const bool useInertial = (inertialSetting != "off" && !inertialSetting.empty())
+                && (actor.mIsPlayer || Settings::values().mGame.mInertialLocomotionNpcs.get())
+                && (actor.mActor != nullptr);
+
+            if (useInertial)
+            {
+                InertialMotion::Preset preset = InertialMotion::parsePreset(inertialSetting);
+                InertialMotion::LocomotionParameters params = InertialMotion::getPresetParameters(preset);
+                if (Settings::values().mGame.mProceduralLean.get())
+                {
+                    params.mProceduralLean = true;
+                    params.mLeanScale = Settings::values().mGame.mLeanScale.get();
+                }
+                else
+                {
+                    params.mProceduralLean = false;
+                }
+
+                if (!actor.mWasOnGround && actor.mIsOnGround)
+                {
+                    actor.mActor->getLocomotionState().reset(
+                        vsg::vec2(actor.mInertia.x, actor.mInertia.y), actor.mRotation.y);
+                }
+
+                if (actor.mIsOnGround && !actor.mIsOnSlope)
+                {
+                    float nominalMaxSpeed = 300.0f;
+                    if (actor.mActor != nullptr)
+                    {
+                        const auto& ptr = actor.mActor->getPtr();
+                        nominalMaxSpeed = std::max(50.0f, ptr.getClass().getMaxSpeed(ptr));
+                    }
+
+                    const float reqLenSq = velocity.x * velocity.x + velocity.y * velocity.y;
+                    if (reqLenSq > nominalMaxSpeed * nominalMaxSpeed && nominalMaxSpeed > 0.0f)
+                    {
+                        const float reqLen = std::sqrt(reqLenSq);
+                        velocity.x *= (nominalMaxSpeed / reqLen);
+                        velocity.y *= (nominalMaxSpeed / reqLen);
+                    }
+
+                    vsg::vec2 smoothed = actor.mActor->getLocomotionState().update(
+                        vsg::vec2(velocity.x, velocity.y), time, params, nominalMaxSpeed);
+                    // The body follows the movement clip's own root speed within a step (task 0108): one unless
+                    // [Game] inertial stride sync is on.
+                    velocity.x = smoothed.x * actor.mStrideShape;
+                    velocity.y = smoothed.y * actor.mStrideShape;
+                }
+
+                if ((velocity.z > 0.f && actor.mIsOnGround && !actor.mIsOnSlope)
+                    || (velocity.z > 0.f && velocity.z + actor.mInertia.z <= -velocity.z && actor.mIsOnSlope))
+                    actor.mInertia = velocity;
+                else if (!actor.mIsOnGround || actor.mIsOnSlope)
+                    velocity = velocity + actor.mInertia;
+            }
+            else
+            {
+                if (actor.mActor != nullptr)
+                    actor.mActor->getLocomotionState().reset();
+
+                if ((velocity.z > 0.f && actor.mIsOnGround && !actor.mIsOnSlope)
+                    || (velocity.z > 0.f && velocity.z + actor.mInertia.z <= -velocity.z && actor.mIsOnSlope))
+                    actor.mInertia = velocity;
+                else if (!actor.mIsOnGround || actor.mIsOnSlope)
+                    velocity = velocity + actor.mInertia;
+            }
         }
 
         // Now that we have the effective movement vector, apply wind forces to it
-        if (worldData.mIsInStorm && velocity.length() > 0)
+        if (worldData.mIsInStorm && vsg::length(velocity) > 0)
         {
             const MWWorld::ESMStore& store = *MWBase::Environment::get().getESMStore();
             const float fStromWalkMult = store.get<ESM::GameSetting>().find("fStromWalkMult")->mValue.getFloat();
-            const float angleCos = worldData.mStormDirection * velocity / velocity.length();
+            const float angleCos = vsg::dot(worldData.mStormDirection, velocity) / vsg::length(velocity);
             velocity *= 1.f + fStromWalkMult * angleCos;
         }
 
-        Stepper stepper(collisionWorld, actor.mCollisionObject);
-        osg::Vec3f origVelocity = velocity;
-        osg::Vec3f newPosition = actor.mPosition;
+        Stepper stepper(physicsSystem, actor.mPhysicsBody);
+        vsg::vec3 origVelocity = velocity;
+        vsg::vec3 newPosition = actor.mPosition;
         /*
          * A loop to find newPosition using tracer, if successful different from the starting position.
          * nextpos is the local variable used to find potential newPosition, using velocity and remainingTime
@@ -195,28 +276,29 @@ namespace MWPhysics
         float remainingTime = time;
 
         int numTimesSlid = 0;
-        osg::Vec3f lastSlideNormal(0, 0, 1);
-        osg::Vec3f lastSlideNormalFallback(0, 0, 1);
+        vsg::vec3 lastSlideNormal(0, 0, 1);
+        vsg::vec3 lastSlideNormalFallback(0, 0, 1);
         bool forceGroundTest = false;
 
         for (int iterations = 0; iterations < sMaxIterations && remainingTime > 0.0001f; ++iterations)
         {
-            osg::Vec3f nextpos = newPosition + velocity * remainingTime;
-            bool underwater = newPosition.z() < swimlevel;
+            vsg::vec3 nextpos = newPosition + velocity * remainingTime;
+            bool underwater = newPosition.z < swimlevel;
 
             // If not able to fly, don't allow to swim up into the air
-            if (!actor.mFlying && nextpos.z() > swimlevel && underwater)
+            if (!actor.mFlying && nextpos.z > swimlevel && underwater)
             {
-                const osg::Vec3f down(0, 0, -1);
+                const vsg::vec3 down(0, 0, -1);
                 velocity = reject(velocity, down);
                 // NOTE: remainingTime is unchanged before the loop continues
                 continue; // velocity updated, calculate nextpos again
             }
 
-            if ((newPosition - nextpos).length2() > 0.0001)
+            if (vsg::length2(newPosition - nextpos) > 0.0001)
             {
                 // trace to where character would go if there were no obstructions
-                tracer.doTrace(actor.mCollisionObject, newPosition, nextpos, collisionWorld, actor.mIsOnGround);
+                tracer.doTrace(
+                    actor.mPhysicsBody, newPosition, nextpos, physicsSystem, collisionMask, actor.mIsOnGround);
 
                 // check for obstructions
                 if (tracer.mFraction >= 1.0f)
@@ -228,11 +310,7 @@ namespace MWPhysics
             else
             {
                 // The current position and next position are nearly the same, so just exit.
-                // Note: Bullet can trigger an assert in debug modes if the positions
-                // are the same, since that causes it to attempt to normalize a zero
-                // length vector (which can also happen with nearly identical vectors, since
-                // precision can be lost due to any math Bullet does internally). Since we
-                // aren't performing any collision detection, we want to reject the next
+                // Since we aren't performing any collision detection, we want to reject the next
                 // position, so that we don't slowly move inside another object.
                 break;
             }
@@ -241,29 +319,35 @@ namespace MWPhysics
                 && ((actor.mIsOnGround && !actor.mIsOnSlope) || isWalkableSlope(tracer.mPlaneNormal));
 
             // We hit something. Check if we can step up.
-            float hitHeight = tracer.mHitPoint.z() - tracer.mEndPos.z() + actor.mHalfExtentsZ;
-            osg::Vec3f oldPosition = newPosition;
+            float hitHeight = tracer.mHitPoint.z - tracer.mEndPos.z + actor.mHalfExtentsZ;
+            vsg::vec3 oldPosition = newPosition;
             bool usedStepLogic = false;
+
             if (!isActor(tracer.mHitObject))
             {
                 if (hitHeight < Constants::sStepSizeUp)
                 {
                     // Try to step up onto it.
                     // NOTE: this modifies newPosition and velocity on its own if successful
-                    usedStepLogic = stepper.step(newPosition, velocity, remainingTime, seenGround, iterations == 0);
+                    usedStepLogic = stepper.step(
+                        newPosition, velocity, remainingTime, seenGround, iterations == 0, collisionMask);
                 }
-                auto* ptrHolder = static_cast<PtrHolder*>(tracer.mHitObject->getUserPointer());
-                if (Object* hitObject = dynamic_cast<Object*>(ptrHolder))
+
+                if (tracer.mHitObject->GetObjectLayer() != Layers::WATER)
                 {
-                    hitObject->addCollision(
-                        actor.mIsPlayer ? ScriptedCollisionType_Player : ScriptedCollisionType_Actor);
+                    Object* hitObject = Misc::Convert::toPointerFromUserData<Object>(tracer.mHitObject->GetUserData());
+                    if (hitObject != nullptr)
+                    {
+                        hitObject->addCollision(
+                            actor.mIsPlayer ? ScriptedCollisionType_Player : ScriptedCollisionType_Actor);
+                    }
                 }
             }
             if (usedStepLogic)
             {
-                if (actor.mIsAquatic && newPosition.z() + actor.mHalfExtentsZ > actor.mWaterlevel)
+                if (actor.mIsAquatic && newPosition.z + actor.mHalfExtentsZ > actor.mWaterlevel)
                     newPosition = oldPosition;
-                else if (!actor.mFlying && actor.mPosition.z() >= swimlevel)
+                else if (!actor.mFlying && actor.mPosition.z >= swimlevel)
                     forceGroundTest = true;
             }
             else
@@ -279,22 +363,23 @@ namespace MWPhysics
                 // pretend that its collision normal is pointing horizontally
                 // (fixes snagging on slightly downward-facing walls, and crawling up the bases of very steep walls
                 // because of the collision margin)
-                if (seenGround && !isWalkableSlope(planeNormal) && planeNormal.z() != 0)
+                if (seenGround && !isWalkableSlope(planeNormal) && planeNormal.z != 0)
                 {
-                    planeNormal.z() = 0;
-                    planeNormal.normalize();
+                    planeNormal.z = 0;
+                    Misc::VsgMath::normalizeInPlace(planeNormal);
                 }
 
                 // Move up to what we ran into (with a bit of a collision margin)
-                if ((newPosition - tracer.mEndPos).length2() > sCollisionMargin * sCollisionMargin)
+                if (vsg::length2(newPosition - tracer.mEndPos) > sCollisionMargin * sCollisionMargin)
                 {
                     auto direction = velocity;
-                    direction.normalize();
+                    Misc::VsgMath::normalizeInPlace(direction);
                     newPosition = tracer.mEndPos;
                     newPosition -= direction * sCollisionMargin;
                 }
 
-                osg::Vec3f newVelocity = (velocity * planeNormal <= 0.0) ? reject(velocity, planeNormal) : velocity;
+                vsg::vec3 newVelocity
+                    = (vsg::dot(velocity, planeNormal) <= 0.0) ? reject(velocity, planeNormal) : velocity;
                 bool usedSeamLogic = false;
 
                 // check for the current and previous collision planes forming an acute angle; slide along the seam if
@@ -302,13 +387,13 @@ namespace MWPhysics
                 // snag
                 if (numTimesSlid > 0)
                 {
-                    auto dotA = lastSlideNormal * origPlaneNormal;
-                    auto dotB = lastSlideNormalFallback * origPlaneNormal;
+                    auto dotA = vsg::dot(lastSlideNormal, origPlaneNormal);
+                    auto dotB = vsg::dot(lastSlideNormalFallback, origPlaneNormal);
                     if (numTimesSlid <= 1) // ignore fallback normal if this is only the first or second slide
                         dotB = 1.0;
                     if (dotA <= 0.0 || dotB <= 0.0)
                     {
-                        osg::Vec3f bestNormal = lastSlideNormal;
+                        vsg::vec3 bestNormal = lastSlideNormal;
                         // use previous-to-previous collision plane if it's acute with current plane but actual previous
                         // plane isn't
                         if (dotB < dotA)
@@ -317,18 +402,18 @@ namespace MWPhysics
                             lastSlideNormal = lastSlideNormalFallback;
                         }
 
-                        auto constraintVector = bestNormal ^ origPlaneNormal; // cross product
-                        if (constraintVector.length2() > 0) // only if it's not zero length
+                        auto constraintVector = vsg::cross(bestNormal, origPlaneNormal); // cross product
+                        if (vsg::length2(constraintVector) > 0) // only if it's not zero length
                         {
-                            constraintVector.normalize();
+                            Misc::VsgMath::normalizeInPlace(constraintVector);
                             newVelocity = project(velocity, constraintVector);
 
                             // version of surface rejection for acute crevices/seams
                             auto averageNormal = bestNormal + origPlaneNormal;
-                            averageNormal.normalize();
-                            tracer.doTrace(actor.mCollisionObject, newPosition,
-                                newPosition + averageNormal * (sCollisionMargin * 2.0), collisionWorld);
-                            newPosition = (newPosition + tracer.mEndPos) / 2.0;
+                            Misc::VsgMath::normalizeInPlace(averageNormal);
+                            tracer.doTrace(actor.mPhysicsBody, newPosition,
+                                newPosition + averageNormal * (sCollisionMargin * 2.0), physicsSystem, collisionMask);
+                            newPosition = Misc::VsgMath::divide(newPosition + tracer.mEndPos, 2.0);
 
                             usedSeamLogic = true;
                         }
@@ -342,19 +427,19 @@ namespace MWPhysics
                 // margin is along the movement path, but this is along the collision normal
                 if (!usedSeamLogic)
                 {
-                    tracer.doTrace(actor.mCollisionObject, newPosition,
-                        newPosition + planeNormal * (sCollisionMargin * 2.0), collisionWorld);
-                    newPosition = (newPosition + tracer.mEndPos) / 2.0;
+                    tracer.doTrace(actor.mPhysicsBody, newPosition,
+                        newPosition + planeNormal * (sCollisionMargin * 2.0), physicsSystem, collisionMask);
+                    newPosition = Misc::VsgMath::divide(newPosition + tracer.mEndPos, 2.0);
                 }
 
                 // short circuit if we went backwards, but only if it was mostly horizontal and we're on the ground
-                if (seenGround && newVelocity * origVelocity <= 0.0f)
+                if (seenGround && vsg::dot(newVelocity, origVelocity) <= 0.0f)
                 {
-                    auto perpendicular = newVelocity ^ origVelocity;
-                    if (perpendicular.length2() > 0.0f)
+                    auto perpendicular = vsg::cross(newVelocity, origVelocity);
+                    if (vsg::length2(perpendicular) > 0.0f)
                     {
-                        perpendicular.normalize();
-                        if (std::abs(perpendicular.z()) > 0.7071f)
+                        Misc::VsgMath::normalizeInPlace(perpendicular);
+                        if (std::abs(perpendicular.z) > 0.7071f)
                             break;
                     }
                 }
@@ -365,8 +450,8 @@ namespace MWPhysics
                 // usedSeamLogic) and doing so would actually break air control in some situations where vanilla allows
                 // air control. Vanilla actually allows you to slide up slopes as long as you're in the "walking"
                 // animation, which can be true even in the air, so allowing this for seams isn't a compatibility break.
-                if (newPosition.z() >= swimlevel && !actor.mFlying && !isWalkableSlope(planeNormal) && !usedSeamLogic)
-                    newVelocity.z() = std::min(newVelocity.z(), velocity.z());
+                if (newPosition.z >= swimlevel && !actor.mFlying && !isWalkableSlope(planeNormal) && !usedSeamLogic)
+                    newVelocity.z = std::min(newVelocity.z, velocity.z);
 
                 numTimesSlid += 1;
                 lastSlideNormalFallback = lastSlideNormal;
@@ -377,32 +462,31 @@ namespace MWPhysics
 
         bool isOnGround = false;
         bool isOnSlope = false;
-        if (forceGroundTest || (actor.mInertia.z() <= 0.f && newPosition.z() >= swimlevel))
+        if (forceGroundTest || (actor.mInertia.z <= 0.f && newPosition.z >= swimlevel))
         {
-            osg::Vec3f from = newPosition;
             auto dropDistance = 2 * sGroundOffset + (actor.mIsOnGround ? sStepSizeDown : 0);
-            osg::Vec3f to = newPosition - osg::Vec3f(0, 0, dropDistance);
-            tracer.doTrace(actor.mCollisionObject, from, to, collisionWorld, actor.mIsOnGround);
+            vsg::vec3 to = newPosition - vsg::vec3(0, 0, dropDistance);
+            tracer.doTrace(actor.mPhysicsBody, newPosition, to, physicsSystem, collisionMask, actor.mIsOnGround);
             if (tracer.mFraction < 1.0f)
             {
                 if (!isActor(tracer.mHitObject))
                 {
                     isOnGround = true;
                     isOnSlope = !isWalkableSlope(tracer.mPlaneNormal);
-                    actor.mStandingOn = tracer.mHitObject;
+                    actor.mStandingOn = tracer.mHitObject->GetID();
 
-                    if (actor.mStandingOn->getBroadphaseHandle()->m_collisionFilterGroup == CollisionType_Water)
+                    if (tracer.mHitObject->GetObjectLayer() == Layers::WATER)
                         actor.mWalkingOnWater = true;
                     if (!actor.mFlying && !isOnSlope)
                     {
                         if (tracer.mFraction * dropDistance > sGroundOffset)
-                            newPosition.z() = tracer.mEndPos.z() + sGroundOffset;
+                            newPosition.z = tracer.mEndPos.z + sGroundOffset;
                         else
                         {
-                            newPosition.z() = tracer.mEndPos.z();
-                            tracer.doTrace(actor.mCollisionObject, newPosition,
-                                newPosition + osg::Vec3f(0, 0, 2 * sGroundOffset), collisionWorld);
-                            newPosition = (newPosition + tracer.mEndPos) / 2.0;
+                            newPosition.z = tracer.mEndPos.z;
+                            tracer.doTrace(actor.mPhysicsBody, newPosition,
+                                newPosition + vsg::vec3(0, 0, 2 * sGroundOffset), physicsSystem, collisionMask);
+                            newPosition = Misc::VsgMath::divide(newPosition + tracer.mEndPos, 2.0);
                         }
                     }
                 }
@@ -410,8 +494,8 @@ namespace MWPhysics
                 {
                     // Vanilla allows actors to float on top of other actors. Do not push them off.
                     if (!actor.mFlying && isWalkableSlope(tracer.mPlaneNormal)
-                        && tracer.mEndPos.z() + sGroundOffset <= newPosition.z())
-                        newPosition.z() = tracer.mEndPos.z() + sGroundOffset;
+                        && tracer.mEndPos.z + sGroundOffset <= newPosition.z)
+                        newPosition.z = tracer.mEndPos.z + sGroundOffset;
 
                     isOnGround = false;
                 }
@@ -425,17 +509,17 @@ namespace MWPhysics
             }
         }
 
-        if ((isOnGround && !isOnSlope) || newPosition.z() < swimlevel || actor.mFlying)
-            actor.mInertia = osg::Vec3f(0.f, 0.f, 0.f);
+        if ((isOnGround && !isOnSlope) || newPosition.z < swimlevel || actor.mFlying)
+            actor.mInertia = vsg::vec3(0.f, 0.f, 0.f);
         else
         {
-            actor.mInertia.z() -= time * Constants::GravityConst * Constants::UnitsPerMeter;
-            if (actor.mInertia.z() < 0)
-                actor.mInertia.z() *= actor.mSlowFall;
+            actor.mInertia.z -= time * Constants::GravityConst * Constants::UnitsPerMeter;
+            if (actor.mInertia.z < 0)
+                actor.mInertia.z *= actor.mSlowFall;
             if (actor.mSlowFall < 1.f)
             {
-                actor.mInertia.x() *= actor.mSlowFall;
-                actor.mInertia.y() *= actor.mSlowFall;
+                actor.mInertia.x *= actor.mSlowFall;
+                actor.mInertia.y *= actor.mSlowFall;
             }
         }
         actor.mIsOnGround = isOnGround;
@@ -443,55 +527,30 @@ namespace MWPhysics
 
         actor.mPosition = newPosition;
         // remove what was added earlier in compensating for doTrace not taking interior transformation into account
-        actor.mPosition.z() -= actor.mHalfExtentsZ; // vanilla-accurate
+        actor.mPosition.z -= actor.mHalfExtentsZ; // vanilla-accurate
     }
 
-    void MovementSolver::move(ProjectileFrameData& projectile, float time, const btCollisionWorld* collisionWorld)
+    JPH::Vec3 addMarginToDelta(JPH::Vec3 delta)
     {
-        btVector3 btFrom = Misc::Convert::toBullet(projectile.mPosition);
-        btVector3 btTo = Misc::Convert::toBullet(projectile.mPosition + projectile.mMovement * time);
-
-        if (btFrom == btTo)
-            return;
-
-        assert(projectile.mProjectile != nullptr);
-
-        ProjectileConvexCallback resultCallback(
-            projectile.mCaster, projectile.mCollisionObject, btFrom, btTo, *projectile.mProjectile);
-        resultCallback.m_collisionFilterMask = CollisionType_AnyPhysical;
-        resultCallback.m_collisionFilterGroup = CollisionType_Projectile;
-
-        const btQuaternion btrot = btQuaternion::getIdentity();
-
-        const btCollisionShape* shape = projectile.mCollisionObject->getCollisionShape();
-        assert(shape->isConvex());
-        collisionWorld->convexSweepTest(static_cast<const btConvexShape*>(shape), btTransform(btrot, btFrom),
-            btTransform(btrot, btTo), resultCallback);
-
-        projectile.mPosition
-            = Misc::Convert::toOsg(projectile.mProjectile->isActive() ? btTo : resultCallback.m_hitPointWorld);
-    }
-
-    btVector3 addMarginToDelta(btVector3 delta)
-    {
-        if (delta.length2() == 0.0)
+        if (delta.LengthSq() == 0.0)
             return delta;
-        return delta + delta.normalized() * sCollisionMargin;
+        return delta + delta.Normalized() * sCollisionMargin;
     }
 
-    void MovementSolver::unstuck(ActorFrameData& actor, const btCollisionWorld* collisionWorld)
+    void MovementSolver::unstuck(ActorFrameData& actor, JPH::PhysicsSystem* physicsSystem)
     {
         if (actor.mSkipCollisionDetection) // noclipping/tcl
             return;
 
-        if (actor.mMovement.length2() == 0) // no AI nor player attempted to move, current position is assumed correct
+        if (vsg::length2(actor.mMovement)
+            == 0) // no AI nor player attempted to move, current position is assumed correct
             return;
 
         auto tempPosition = actor.mPosition;
 
         if (actor.mStuckFrames >= 10)
         {
-            if ((actor.mLastStuckPosition - actor.mPosition).length2() < 100)
+            if (vsg::length2(actor.mLastStuckPosition - actor.mPosition) < 100)
                 return;
             else
             {
@@ -503,11 +562,11 @@ namespace MWPhysics
         // use vanilla-accurate collision hull position hack (do same hitbox offset hack as movement solver)
         // if vanilla compatibility didn't matter, the "correct" collision hull position would be
         // physicActor->getScaledMeshTranslation()
-        const auto verticalHalfExtent = osg::Vec3f(0.0, 0.0, actor.mHalfExtentsZ);
+        const auto verticalHalfExtent = vsg::vec3(0.0f, 0.0f, actor.mHalfExtentsZ);
 
         // use a 3d approximation of the movement vector to better judge player intent
-        auto velocity = (osg::Quat(actor.mRotation.x(), osg::Vec3f(-1, 0, 0))
-                            * osg::Quat(actor.mRotation.y(), osg::Vec3f(0, 0, -1)))
+        auto velocity = vsg::quat(Misc::VsgMath::makeRotateFromAxis(actor.mRotation.x, vsg::vec3(-1, 0, 0))
+                            * Misc::VsgMath::makeRotateFromAxis(actor.mRotation.y, vsg::vec3(0, 0, -1)))
             * actor.mMovement;
         // try to pop outside of the world before doing anything else if we're inside of it
         if (!actor.mIsOnGround || actor.mIsOnSlope)
@@ -515,68 +574,107 @@ namespace MWPhysics
 
         // because of the internal collision box offset hack, and the fact that we're moving the collision box manually,
         // we need to replicate part of the collision box's transform process from scratch
-        osg::Vec3f refPosition = tempPosition + verticalHalfExtent;
-        osg::Vec3f goodPosition = refPosition;
-        const btTransform oldTransform = actor.mCollisionObject->getWorldTransform();
-        btTransform newTransform = oldTransform;
+        vsg::vec3 refPosition = tempPosition + verticalHalfExtent;
+        vsg::vec3 goodPosition = refPosition;
 
-        auto gatherContacts = [&](btVector3 newOffset) -> ContactCollectionCallback {
-            goodPosition = refPosition + Misc::Convert::toOsg(addMarginToDelta(newOffset));
-            newTransform.setOrigin(Misc::Convert::toBullet(goodPosition));
-            actor.mCollisionObject->setWorldTransform(newTransform);
-
-            ContactCollectionCallback callback(*actor.mCollisionObject, velocity);
-            ContactTestWrapper::contactTest(
-                const_cast<btCollisionWorld*>(collisionWorld), actor.mCollisionObject, callback);
-            return callback;
-        };
-
-        // check whether we're inside the world with our collision box with manually-derived offset
-        auto contactCallback = gatherContacts({ 0.0, 0.0, 0.0 });
-        if (contactCallback.mDistance < -sAllowedPenetration)
+        JPH::BodyLockRead lock(physicsSystem->GetBodyLockInterface(), actor.mPhysicsBody);
+        if (lock.Succeeded())
         {
-            ++actor.mStuckFrames;
-            actor.mLastStuckPosition = actor.mPosition;
-            // we are; try moving it out of the world
-            auto positionDelta = contactCallback.mContactSum;
-            // limit rejection delta to the largest known individual rejections
-            if (std::abs(positionDelta.x()) > contactCallback.mMaxX)
-                positionDelta *= contactCallback.mMaxX / std::abs(positionDelta.x());
-            if (std::abs(positionDelta.y()) > contactCallback.mMaxY)
-                positionDelta *= contactCallback.mMaxY / std::abs(positionDelta.y());
-            if (std::abs(positionDelta.z()) > contactCallback.mMaxZ)
-                positionDelta *= contactCallback.mMaxZ / std::abs(positionDelta.z());
+            const JPH::Body& actorBody = lock.GetBody();
+            const Actor* actorPtr = Misc::Convert::toPointerFromUserData<Actor>(actorBody.GetUserData());
+            const JPH::ShapeRefC shape
+                = (actorPtr && actorPtr->getMovementShape()) ? actorPtr->getMovementShape() : actorBody.GetShape();
+            const JPH::RMat44& trans = actorBody.GetWorldTransform();
 
-            auto contactCallback2 = gatherContacts(positionDelta);
-            // successfully moved further out from contact (does not have to be in open space, just less inside of
-            // things)
-            if (contactCallback2.mDistance > contactCallback.mDistance)
-                tempPosition = goodPosition - verticalHalfExtent;
-            // try again but only upwards (fixes some bad coc floors)
-            else
+            JPH::RMat44 newTransformJolt = (actorPtr && actorPtr->isMovementRotationallyInvariant())
+                ? JPH::RMat44::sTranslation(trans.GetTranslation())
+                : trans;
+            const JPH::Vec3 scale = JPH::Vec3::sReplicate(1.0f);
+
+            // Create a mask that is same of the actor minus projectiles and other actors
+            // Overlapping actors are separated by the actor-actor handling in ActorConvexCallback instead
+            int collisionMask = actor.mCollisionMask;
+            collisionMask = collisionMask & ~Layers::PROJECTILE;
+            collisionMask = collisionMask & ~Layers::ACTOR;
+
+            // Filter out layers
+            JPH::DefaultBroadPhaseLayerFilter broadphaseLayerFilter
+                = physicsSystem->GetDefaultBroadPhaseLayerFilter(Layers::ACTOR);
+            MaskedObjectLayerFilter objectLayerFilter(collisionMask);
+            lock.ReleaseLock();
+
+            // NOTE: the actor body itself is never moved here, the query shape is placed at the candidate
+            // transform directly so other threads never observe the temporary positions
+            auto gatherContacts = [&](JPH::Vec3 newOffset) -> ContactCollectionCallback {
+                goodPosition = refPosition + Misc::Convert::toOsg(addMarginToDelta(newOffset));
+                newTransformJolt.SetTranslation(Misc::Convert::toJolt<JPH::RVec3>(goodPosition));
+
+                // Collide with all edges, dont collect face data and ignore backfaces
+                JPH::CollideShapeSettings settings;
+                settings.mActiveEdgeMode = JPH::EActiveEdgeMode::CollideWithAll;
+                settings.mBackFaceMode = JPH::EBackFaceMode::IgnoreBackFaces;
+                settings.mCollectFacesMode = JPH::ECollectFacesMode::NoFaces;
+
+                // Ignore actors own body
+                JPH::IgnoreSingleBodyFilter bodyFilter(actor.mPhysicsBody);
+
+                // Query against actor shape
+                ContactCollectionCallback ioCollector(velocity);
+                physicsSystem->GetNarrowPhaseQuery().CollideShape(shape, scale, newTransformJolt, settings,
+                    JPH::RVec3::sZero(), ioCollector, broadphaseLayerFilter, objectLayerFilter, bodyFilter);
+                return ioCollector;
+            };
+
+            // check whether we're inside the world with our collision box with manually-derived offset
+            auto contactCallback = gatherContacts({ 0.0, 0.0, 0.0 });
+            if (contactCallback.mDistance < -sAllowedPenetration)
             {
-                // upwards-only offset
-                auto contactCallback3 = gatherContacts({ 0.0, 0.0, std::abs(positionDelta.z()) });
-                // success
-                if (contactCallback3.mDistance > contactCallback.mDistance)
+                ++actor.mStuckFrames;
+                actor.mLastStuckPosition = actor.mPosition;
+                // we are; try moving it out of the world
+                auto positionDelta = contactCallback.mContactSum;
+                // limit rejection delta to the largest known individual rejections
+                if (std::abs(positionDelta.GetX()) > contactCallback.mMaxX)
+                    positionDelta *= contactCallback.mMaxX / std::abs(positionDelta.GetX());
+                if (std::abs(positionDelta.GetY()) > contactCallback.mMaxY)
+                    positionDelta *= contactCallback.mMaxY / std::abs(positionDelta.GetY());
+                if (std::abs(positionDelta.GetZ()) > contactCallback.mMaxZ)
+                    positionDelta *= contactCallback.mMaxZ / std::abs(positionDelta.GetZ());
+
+                auto contactCallback2 = gatherContacts(positionDelta);
+                // successfully moved further out from contact (does not have to be in open space, just less inside of
+                // things)
+                if (contactCallback2.mDistance > contactCallback.mDistance)
                     tempPosition = goodPosition - verticalHalfExtent;
+                // try again but only upwards (fixes some bad coc floors)
                 else
-                // try again but fixed distance up
                 {
-                    auto contactCallback4 = gatherContacts({ 0.0, 0.0, 10.0 });
+                    // upwards-only offset
+                    auto contactCallback3 = gatherContacts({ 0.0, 0.0, std::abs(positionDelta.GetZ()) });
                     // success
-                    if (contactCallback4.mDistance > contactCallback.mDistance)
+                    if (contactCallback3.mDistance > contactCallback.mDistance)
                         tempPosition = goodPosition - verticalHalfExtent;
+                    else
+                    // try again but fixed distance up
+                    {
+                        auto contactCallback4 = gatherContacts({ 0.0, 0.0, 10.0 });
+                        // success
+                        if (contactCallback4.mDistance > contactCallback.mDistance)
+                            tempPosition = goodPosition - verticalHalfExtent;
+                    }
                 }
             }
+            else
+            {
+                actor.mStuckFrames = 0;
+                actor.mLastStuckPosition = { 0, 0, 0 };
+            }
+
+            actor.mPosition = tempPosition;
         }
         else
         {
-            actor.mStuckFrames = 0;
-            actor.mLastStuckPosition = { 0, 0, 0 };
+            assert(false);
         }
-
-        actor.mCollisionObject->setWorldTransform(oldTransform);
-        actor.mPosition = tempPosition;
     }
 }

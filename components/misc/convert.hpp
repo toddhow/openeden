@@ -3,81 +3,180 @@
 
 #include <components/esm/position.hpp>
 #include <components/esm3/loadpgrd.hpp>
+#include <components/misc/vsgmath.hpp>
 
-#include <LinearMath/btQuaternion.h>
-#include <LinearMath/btTransform.h>
-#include <LinearMath/btVector3.h>
-#include <osg/Quat>
-#include <osg/Vec3f>
+#include <Jolt/Jolt.h>
+#include <Jolt/Math/Float3.h>
+#include <Jolt/Math/Mat44.h>
+#include <Jolt/Math/Real.h>
+
+#include <vsg/maths/mat4.h>
+#include <vsg/maths/quat.h>
+#include <vsg/maths/vec2.h>
+#include <vsg/maths/vec3.h>
 
 namespace Misc::Convert
 {
-    inline osg::Vec3f makeOsgVec3f(const float* values)
+    inline vsg::vec3 makeOsgVec3f(const float* values)
     {
-        return osg::Vec3f(values[0], values[1], values[2]);
+        return vsg::vec3(values[0], values[1], values[2]);
     }
 
-    inline osg::Vec3f makeOsgVec3f(const ESM::Pathgrid::Point& value)
+    inline vsg::vec3 makeOsgVec3f(const ESM::Pathgrid::Point& value)
     {
-        return osg::Vec3f(static_cast<float>(value.mX), static_cast<float>(value.mY), static_cast<float>(value.mZ));
+        return vsg::vec3(static_cast<float>(value.mX), static_cast<float>(value.mY), static_cast<float>(value.mZ));
     }
 
-    inline btVector3 toBullet(const osg::Vec3f& vec)
+    template <typename T>
+    inline T toJolt(const vsg::vec3& vec)
     {
-        return btVector3(vec.x(), vec.y(), vec.z());
+        return T(vec.x, vec.y, vec.z);
     }
 
-    inline btQuaternion toBullet(const osg::Quat& quat)
+    template <typename T>
+    inline T toJolt(const vsg::dvec3& vec)
     {
-        return btQuaternion(quat.x(), quat.y(), quat.z(), quat.w());
+        return T(vec.x, vec.y, vec.z);
     }
 
-    inline osg::Vec3d toOsg(const btVector3& vec)
+    template <>
+    inline JPH::Vec3 toJolt<JPH::Vec3>(const vsg::dvec3& vec)
     {
-        return osg::Vec3d(vec.x(), vec.y(), vec.z());
+        return JPH::Vec3(static_cast<float>(vec.x), static_cast<float>(vec.y), static_cast<float>(vec.z));
     }
 
-    inline osg::Vec3f makeOsgVec3f(const btVector3& vec)
+    template <>
+    inline JPH::Float3 toJolt<JPH::Float3>(const vsg::dvec3& vec)
     {
-        return toOsg(vec);
+        return JPH::Float3(static_cast<float>(vec.x), static_cast<float>(vec.y), static_cast<float>(vec.z));
     }
 
-    inline osg::Quat toOsg(const btQuaternion& quat)
+    template <typename T>
+    inline T toJolt(const JPH::RVec3& vec)
     {
-        return osg::Quat(quat.x(), quat.y(), quat.z(), quat.w());
+        return T(vec.GetX(), vec.GetY(), vec.GetZ());
     }
 
-    inline osg::Quat makeOsgQuat(const float (&rotation)[3])
+    template <>
+    inline JPH::Vec3 toJolt<JPH::Vec3>(const JPH::RVec3& vec)
     {
-        return osg::Quat(rotation[2], osg::Vec3f(0, 0, -1)) * osg::Quat(rotation[1], osg::Vec3f(0, -1, 0))
-            * osg::Quat(rotation[0], osg::Vec3f(-1, 0, 0));
+        return JPH::Vec3(
+            static_cast<float>(vec.GetX()), static_cast<float>(vec.GetY()), static_cast<float>(vec.GetZ()));
     }
 
-    inline osg::Quat makeOsgQuat(const ESM::Position& position)
+    template <>
+    inline JPH::Float3 toJolt<JPH::Float3>(const JPH::RVec3& vec)
+    {
+        return JPH::Float3(
+            static_cast<float>(vec.GetX()), static_cast<float>(vec.GetY()), static_cast<float>(vec.GetZ()));
+    }
+
+    template <typename T>
+    inline T toJolt(const JPH::Float3& vec)
+    {
+        return T(vec.x, vec.y, vec.z);
+    }
+
+    inline JPH::Quat toJolt(const vsg::dquat& quat)
+    {
+        return JPH::Quat(static_cast<float>(quat.x), static_cast<float>(quat.y), static_cast<float>(quat.z),
+            static_cast<float>(quat.w));
+    }
+
+    inline vsg::dmat4 toOsgNoScale(const JPH::Mat44& joltMatrix)
+    {
+        auto inPosition = joltMatrix.GetTranslation();
+        auto subRot = joltMatrix.GetRotation().GetQuaternion();
+        vsg::dmat4 mat = VsgMath::toMatrix(vsg::dquat(subRot.GetX(), subRot.GetY(), subRot.GetZ(), subRot.GetW()));
+        VsgMath::setTrans(mat, vsg::vec3(inPosition.GetX(), inPosition.GetY(), inPosition.GetZ()));
+        return mat;
+    }
+
+    inline JPH::RMat44 toJoltNoScale(const vsg::dmat4& mat)
+    {
+        JPH::Quat quat = toJolt(VsgMath::rotationOf(mat)).Normalized();
+        vsg::dvec3 trans = VsgMath::getTrans(mat);
+        return JPH::RMat44::sRotationTranslation(quat, toJolt<JPH::RVec3>(trans));
+    }
+
+    inline vsg::vec3 toOsg(const JPH::RVec3& vec)
+    {
+        return vsg::vec3(
+            static_cast<float>(vec.GetX()), static_cast<float>(vec.GetY()), static_cast<float>(vec.GetZ()));
+    }
+
+#ifdef JPH_DOUBLE_PRECISION
+    inline vsg::vec3 toOsg(const JPH::Vec3& vec)
+    {
+        return vsg::vec3(
+            static_cast<float>(vec.GetX()), static_cast<float>(vec.GetY()), static_cast<float>(vec.GetZ()));
+    }
+#endif
+
+    template <typename T>
+    inline T* toPointerFromUserData(uint64_t userData)
+    {
+        if (userData > 0)
+        {
+            // Converts from userdata uintptr to class type
+            // You should know the userdata points to the correct type!
+            T* ptr = reinterpret_cast<T*>(static_cast<uintptr_t>(userData));
+            return ptr;
+        }
+        return nullptr;
+    }
+
+    inline vsg::vec3 toOsg(const JPH::Float3& vec)
+    {
+        return vsg::vec3(vec.x, vec.y, vec.z);
+    }
+
+    inline vsg::dquat makeOsgQuat(const float (&rotation)[3])
+    {
+        return VsgMath::makeRotateFromAxis(rotation[2], vsg::vec3(0, 0, -1))
+            * VsgMath::makeRotateFromAxis(rotation[1], vsg::vec3(0, -1, 0))
+            * VsgMath::makeRotateFromAxis(rotation[0], vsg::vec3(-1, 0, 0));
+    }
+
+    inline vsg::dquat makeOsgQuat(const ESM::Position& position)
     {
         return makeOsgQuat(position.rot);
     }
 
-    inline btQuaternion makeBulletQuaternion(const float (&rotation)[3])
+    inline vsg::dquat makeQuaternion(const float (&rotation)[3])
     {
-        return btQuaternion(btVector3(0, 0, -1), rotation[2]) * btQuaternion(btVector3(0, -1, 0), rotation[1])
-            * btQuaternion(btVector3(-1, 0, 0), rotation[0]);
+        return vsg::dquat(0, 0, -1, rotation[2]) * vsg::dquat(0, -1, 0, rotation[1])
+            * vsg::dquat(-1, 0, 0, rotation[0]);
     }
 
-    inline btQuaternion makeBulletQuaternion(const ESM::Position& position)
+    inline vsg::dquat makeQuaternion(const ESM::Position& position)
     {
-        return makeBulletQuaternion(position.rot);
+        return makeQuaternion(position.rot);
     }
 
-    inline btTransform makeBulletTransform(const ESM::Position& position)
+    inline vsg::dmat4 makeOSGTransform(const ESM::Position& position)
     {
-        return btTransform(makeBulletQuaternion(position), toBullet(position.asVec3()));
+        vsg::dmat4 mat = VsgMath::toMatrix(makeQuaternion(position));
+        VsgMath::setTrans(mat, vsg::vec3(position.asVec3()));
+        return mat;
     }
 
-    inline osg::Vec2f toOsgXY(const btVector3& value)
+    inline vsg::vec2 toOsgXY(const vsg::vec3& value)
     {
-        return osg::Vec2f(static_cast<float>(value.x()), static_cast<float>(value.y()));
+        return vsg::vec2(static_cast<float>(value.x), static_cast<float>(value.y));
     }
+
+    inline vsg::vec2 toOsgXY(const JPH::RVec3& value)
+    {
+        return vsg::vec2(static_cast<float>(value.GetX()), static_cast<float>(value.GetY()));
+    }
+
+#ifdef JPH_DOUBLE_PRECISION
+    inline vsg::vec2 toOsgXY(const JPH::Vec3& value)
+    {
+        return vsg::vec2(static_cast<float>(value.GetX()), static_cast<float>(value.GetY()));
+    }
+#endif
 }
 
 #endif

@@ -5,17 +5,17 @@
 #include <numeric>
 #include <sstream>
 
-#include <osg/Matrixf>
-
 #include <components/debug/debuglog.hpp>
 #include <components/misc/resourcehelpers.hpp>
 #include <components/misc/rng.hpp>
+#include <components/misc/vsgmath.hpp>
 #include <components/settings/values.hpp>
 #include <components/vfs/manager.hpp>
 #include <components/vfs/pathutil.hpp>
 #include <components/vfs/recursivedirectoryiterator.hpp>
 
 #include "../mwbase/environment.hpp"
+#include "../mwbase/mechanicsmanager.hpp"
 #include "../mwbase/statemanager.hpp"
 #include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
@@ -24,6 +24,8 @@
 #include "../mwworld/esmstore.hpp"
 
 #include "../mwmechanics/actorutil.hpp"
+
+#include "../mwgui/sessionpolicy.hpp"
 
 #include "constants.hpp"
 #include "ffmpegdecoder.hpp"
@@ -199,7 +201,7 @@ namespace MWSound
         return mStreams.get();
     }
 
-    StreamPtr SoundManager::playVoice(DecoderPtr decoder, const osg::Vec3f& pos, bool playlocal)
+    StreamPtr SoundManager::playVoice(DecoderPtr decoder, const vsg::vec3& pos, bool playlocal)
     {
         MWBase::World* world = MWBase::Environment::get().getWorld();
         static const float fAudioMinDistanceMult
@@ -308,6 +310,9 @@ namespace MWSound
         // Can not interrupt scripted music by built-in playlists
         if (mMusicType == MusicType::MWScript && type != MusicType::MWScript)
             return;
+        // Task 0209: the neutral world's director owns the channel once it has played something in this session.
+        if (mMusicType == MusicType::Neutral && type != MusicType::Neutral)
+            return;
 
         mMusicType = type;
         advanceMusic(filename, fade);
@@ -323,14 +328,14 @@ namespace MWSound
             return;
 
         MWBase::World* world = MWBase::Environment::get().getWorld();
-        const osg::Vec3f pos = world->getActorHeadTransform(ptr).getTrans();
+        auto pos = world->getActorHeadPosition(ptr);
 
         stopSay(ptr);
         StreamPtr sound = playVoice(std::move(decoder), pos, (ptr == MWMechanics::getPlayer()));
         if (!sound)
             return;
 
-        mSaySoundsQueue.emplace(ptr.mRef, SaySound{ ptr.mCell, std::move(sound) });
+        mSaySoundsQueue.emplace(ptr.mRef, SaySound{ ptr.mCell, std::move(sound), std::string(filename.value()) });
     }
 
     float SoundManager::getSaySoundLoudness(const MWWorld::ConstPtr& ptr) const
@@ -345,6 +350,24 @@ namespace MWSound
         return 0.0f;
     }
 
+    bool SoundManager::getSayPlayback(const MWWorld::ConstPtr& ptr, std::string_view& file, float& seconds) const
+    {
+        // Task 0071. A line is in the queue until the next update moves it to the active map (sayActive looks in both).
+        auto found = mSaySoundsQueue.find(ptr.mRef);
+        if (found == mSaySoundsQueue.end())
+        {
+            found = mActiveSaySounds.find(ptr.mRef);
+            if (found == mActiveSaySounds.end())
+                return false;
+        }
+        Stream* stream = found->second.mStream.get();
+        if (!mOutput->isStreamPlaying(stream))
+            return false;
+        file = found->second.mFile;
+        seconds = mOutput->getStreamOffset(stream);
+        return true;
+    }
+
     void SoundManager::say(VFS::Path::NormalizedView filename)
     {
         if (!mOutput->isInitialized())
@@ -355,11 +378,11 @@ namespace MWSound
             return;
 
         stopSay(MWWorld::ConstPtr());
-        StreamPtr sound = playVoice(std::move(decoder), osg::Vec3f(), true);
+        StreamPtr sound = playVoice(std::move(decoder), vsg::vec3(), true);
         if (!sound)
             return;
 
-        mActiveSaySounds.emplace(nullptr, SaySound{ nullptr, std::move(sound) });
+        mActiveSaySounds.emplace(nullptr, SaySound{ nullptr, std::move(sound), std::string(filename.value()) });
     }
 
     bool SoundManager::sayDone(const MWWorld::ConstPtr& ptr) const
@@ -452,8 +475,8 @@ namespace MWSound
         if (!mOutput->isInitialized())
             return true;
 
-        const osg::Vec3f objpos(ptr.getRefData().getPosition().asVec3());
-        const float squaredDist = (mListenerPos - objpos).length2();
+        const vsg::vec3 objpos(ptr.getRefData().getPosition().asVec3());
+        const float squaredDist = vsg::length2(mListenerPos - objpos);
         if ((mode & PlayMode::RemoveAtDistance) && squaredDist > sSoundCullDistance * sSoundCullDistance)
             return true;
 
@@ -524,8 +547,8 @@ namespace MWSound
         // Only one copy of given sound can be played at time on ptr, so stop previous copy
         stopSound(sfx, ptr);
 
-        const osg::Vec3f objpos(ptr.getRefData().getPosition().asVec3());
-        const float squaredDist = (mListenerPos - objpos).length2();
+        const vsg::vec3 objpos(ptr.getRefData().getPosition().asVec3());
+        const float squaredDist = vsg::length2(mListenerPos - objpos);
 
         bool played;
         SoundPtr sound = getSoundRef();
@@ -600,7 +623,7 @@ namespace MWSound
         return playSound3D(ptr, sfx, volume, pitch, type, mode, offset);
     }
 
-    Sound* SoundManager::playSound3D(const osg::Vec3f& initialPos, const ESM::RefId& soundId, float volume, float pitch,
+    Sound* SoundManager::playSound3D(const vsg::vec3& initialPos, const ESM::RefId& soundId, float volume, float pitch,
         Type type, PlayMode mode, float offset)
     {
         if (!mOutput->isInitialized())
@@ -611,7 +634,7 @@ namespace MWSound
         if (!sfx)
             return nullptr;
 
-        const float squaredDist = (mListenerPos - initialPos).length2();
+        const float squaredDist = vsg::length2(mListenerPos - initialPos);
 
         SoundPtr sound = getSoundRef();
         sound->init([&] {
@@ -909,8 +932,8 @@ namespace MWSound
         const float maxDist = sound->getDistanceCull() ? sSoundCullDistance : sound->getMaxDistance();
         const float squaredMaxDist = maxDist * maxDist;
 
-        const osg::Vec3f pos = sound->getPosition();
-        const float squaredDist = (mListenerPos - pos).length2();
+        const vsg::vec3 pos = sound->getPosition();
+        const float squaredDist = vsg::length2(mListenerPos - pos);
 
         if (squaredDist > squaredMaxDist)
         {
@@ -977,8 +1000,8 @@ namespace MWSound
                         sound->setLastPosition(sound->getPosition());
                         sound->setPosition(ptr.getRefData().getPosition().asVec3());
                         MWBase::World* world = MWBase::Environment::get().getWorld();
-                        sound->setVelocity(
-                            (sound->getPosition() - sound->getLastPosition()) / world->getPhysicsFrameRateDt());
+                        sound->setVelocity(Misc::VsgMath::divide(
+                            sound->getPosition() - sound->getLastPosition(), world->getPhysicsFrameRateDt()));
                     }
 
                     cull3DSound(sound);
@@ -1017,9 +1040,9 @@ namespace MWSound
                 {
                     sound->setLastPosition(sound->getPosition());
                     MWBase::World* world = MWBase::Environment::get().getWorld();
-                    sound->setPosition(world->getActorHeadTransform(ptr).getTrans());
-                    sound->setVelocity(
-                        (sound->getPosition() - sound->getLastPosition()) / world->getPhysicsFrameRateDt());
+                    sound->setPosition(world->getActorHeadPosition(ptr));
+                    sound->setVelocity(Misc::VsgMath::divide(
+                        sound->getPosition() - sound->getLastPosition(), world->getPhysicsFrameRateDt()));
                 }
 
                 cull3DSound(sound);
@@ -1075,7 +1098,7 @@ namespace MWSound
                 streamMusicFull(mNextMusic);
                 mNextMusic = VFS::Path::Normalized();
             }
-            else
+            else if (mMusicType != MusicType::Neutral)
                 mMusicType = MusicType::Normal;
         }
         else
@@ -1095,16 +1118,20 @@ namespace MWSound
 
         if (isMainMenu && !isMusicPlaying())
         {
-            if (mVFS->exists(MWSound::titleMusic))
-                streamMusic(MWSound::titleMusic, MWSound::MusicType::Normal);
+            // Task 0215: a game pack's session with its own menus or music plays its main theme (or nothing), never
+            // Morrowind's title music; every other session is as before.
+            const MWGui::SessionPresentation::Policy& policy = MWGui::SessionPresentation::currentPolicy();
+            const VFS::Path::NormalizedView packTheme("music/special/mus_maintheme.xwm"); // kPackThemeFile
+            if (!policy.replacesTitleMusic())
+            {
+                if (mVFS->exists(MWSound::titleMusic))
+                    streamMusic(MWSound::titleMusic, MWSound::MusicType::Normal);
+            }
+            else if (policy.playsPackTheme() && mVFS->exists(packTheme))
+                streamMusic(packTheme, MWSound::MusicType::Normal);
         }
 
         updateSounds(duration);
-        if (state != MWBase::StateManager::State_NoGame)
-        {
-            updateRegionSound(duration);
-            updateWaterSound();
-        }
     }
 
     void SoundManager::processChangedSettings(const Settings::CategorySettingVector& settings)
@@ -1147,7 +1174,7 @@ namespace MWSound
     }
 
     void SoundManager::setListenerPosDir(
-        const osg::Vec3f& pos, const osg::Vec3f& dir, const osg::Vec3f& up, bool underwater)
+        const vsg::vec3& pos, const vsg::vec3& dir, const vsg::vec3& up, bool underwater)
     {
         mListenerPos = pos;
         mListenerDir = dir;
@@ -1158,7 +1185,7 @@ namespace MWSound
         mWaterSoundUpdater.setUnderwater(underwater);
     }
 
-    void SoundManager::setListenerVel(const osg::Vec3f& vel)
+    void SoundManager::setListenerVel(const vsg::vec3& vel)
     {
         mListenerVel = vel;
     }

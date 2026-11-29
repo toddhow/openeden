@@ -1,10 +1,12 @@
 #ifndef GAME_MWWORLD_WORLDIMP_H
 #define GAME_MWWORLD_WORLDIMP_H
 
-#include <osg/Timer>
-#include <osg/ref_ptr>
+#include <map>
+#include <set>
+#include <unordered_map>
 
 #include <components/debug/debuglog.hpp>
+#include <components/detournavigator/agentbounds.hpp>
 #include <components/esm3/readerscache.hpp>
 #include <components/misc/rng.hpp>
 #include <components/settings/settings.hpp>
@@ -17,31 +19,17 @@
 #include "globals.hpp"
 #include "groundcoverstore.hpp"
 #include "localscripts.hpp"
+#include "neutralcorpseposes.hpp"
+#include "neutralgaze.hpp"
+#include "neutralmouth.hpp"
 #include "ptr.hpp"
 #include "scene.hpp"
 #include "timestamp.hpp"
 #include "worldmodel.hpp"
 
-namespace osg
-{
-    class Group;
-    class Stats;
-}
-
-namespace osgViewer
-{
-    class Viewer;
-}
-
 namespace Resource
 {
     class ResourceSystem;
-}
-
-namespace SceneUtil
-{
-    class WorkQueue;
-    class UnrefQueue;
 }
 
 namespace ESM
@@ -57,19 +45,26 @@ namespace Files
 
 namespace MWRender
 {
-    class SkyManager;
-    class Animation;
     class Camera;
-    class PostProcessor;
+    class RenderManager;
 }
-
+namespace MWState
+{
+    class Loading;
+}
 namespace ToUTF8
 {
     class Utf8Encoder;
 }
 
+namespace Render::Gi
+{
+    class RayWorld;
+}
+
 namespace MWPhysics
 {
+    class PhysicsSystem;
     class Object;
 }
 
@@ -79,14 +74,17 @@ namespace MWWorld
     class WeatherManager;
     class Player;
     class ProjectileManager;
+    class NeutralProjectiles;
+    class NeutralSceneSpeech;
+    class NeutralMusicDriver; // task 0209
+    class NeutralPlayerNameDriver; // task 0228
+    class NeutralImageSpaceDriver; // task 0257
 
     /// \brief The game world and its visual representation
 
     class World final : public MWBase::World
     {
     private:
-        Resource::ResourceSystem* mResourceSystem;
-
         ESM::ReadersCache mReaders;
         MWWorld::ESMStore mStore;
         GroundcoverStore mGroundcoverStore;
@@ -100,24 +98,50 @@ namespace MWWorld
 
         std::unique_ptr<MWWorld::Player> mPlayer;
         std::unique_ptr<MWPhysics::PhysicsSystem> mPhysics;
+        std::unique_ptr<Render::Gi::RayWorld> mReflectionRayWorld; // task 0401: rays for the dynamic cubemap
         std::unique_ptr<DetourNavigator::Navigator> mNavigator;
-        std::unique_ptr<MWRender::RenderingManager> mRendering;
+        std::set<DetourNavigator::AgentBounds> mNeutralPathAgents; // task 0135 S4: agents added for neutral go-to paths
+        MWRender::RenderManager* mRendering;
         std::unique_ptr<MWWorld::Scene> mWorldScene;
         std::unique_ptr<MWWorld::WeatherManager> mWeatherManager;
         std::unique_ptr<MWWorld::DateTimeManager> mTimeManager;
         std::unique_ptr<ProjectileManager> mProjectileManager;
+        std::unique_ptr<NeutralSceneSpeech> mNeutralSceneSpeech; // task 0194: the lines of the pack's scenes
+        std::map<const void*, Ptr> mNeutralSpeakers; // the actor behind each speech key
+        std::map<const void*, NeutralMouthDriver> mNeutralMouths; // task 0235: the mouths of the scene speakers
+        NeutralGaze mNeutralGaze; // task 0445: who looks at whom
+        // Task 0452 (`[Game] neutral actor talk gestures`): per speaking person, when its voice started and what the
+        // response said about its gesture (kept until the voice starts).
+        struct NeutralGestureState
+        {
+            bool mSaying = false;
+            float mLastStart = -1e9f;
+            std::uint32_t mSerial = 0;
+            std::uint64_t mGeneration = 0;
+        };
+        std::map<const void*, NeutralGestureState> mNeutralGestures;
+        std::vector<Ptr> mNeutralGesturePtrs; // scratch
+        float mNeutralGestureClock = 0.f;
+        std::uint64_t mNeutralGestureGeneration = 0;
+        std::vector<Ptr> mNeutralGazePtrs; // scratch, the actors the driver is given
+        std::vector<NeutralGazeActor> mNeutralGazeActors;
+        std::vector<NeutralGazeResult> mNeutralGazeResults;
+        std::unique_ptr<NeutralProjectiles> mNeutralProjectiles; // task 0178: the arrows of the neutral combat bridge
+        std::unique_ptr<NeutralMusicDriver> mNeutralMusic; // task 0209: a game pack's music, made on first use
+        bool mNeutralMusicTried = false;
+        std::unique_ptr<NeutralPlayerNameDriver> mNeutralPlayerName; // task 0228: the pack's player name
+        bool mNeutralPlayerNameTried = false;
+        std::unique_ptr<NeutralImageSpaceDriver> mNeutralImageSpace; // task 0257: a game pack's effects on the picture
+        bool mNeutralImageSpaceTried = false;
 
-        bool mSky;
         bool mGodMode;
         bool mScriptsEnabled;
-        bool mDiscardMovements;
+        bool mDiscardMovements = true; // drop the movement queued before a teleport or a time skip
         std::vector<std::string> mContentFiles;
 
         std::filesystem::path mUserDataPath;
 
         int mActivationDistanceOverride;
-
-        std::string mStartCell;
 
         float mSwimHeightScale;
 
@@ -138,11 +162,22 @@ namespace MWWorld
         uint32_t mRandomSeed{};
         bool mIdsRebuilt{};
 
+        // Task 0177 (neutral saves): the bytes of the save's neutral record, kept by readRecord on the loading worker
+        // until saveLoaded restores them on the main thread.
+        std::vector<std::byte> mNeutralSaveBytes;
+        bool writesNeutralSave() const;
+        void writeNeutralSave(ESM::ESMWriter& writer) const;
+        void restoreNeutralSave();
+
         // not implemented
         World(const World&) = delete;
         World& operator=(const World&) = delete;
 
+        std::unique_ptr<MWWorld::WeatherManager> makeWeatherManager();
         void updateWeather(float duration, bool paused = false);
+        void updateNeutralMusic(float duration);
+        void updateNeutralPlayerName();
+        void updateNeutralImageSpace();
 
         void initObjectInCell(const Ptr& ptr, CellStore& cell, bool adjustPos);
         Ptr moveObjectToCell(const Ptr& ptr, CellStore* cell, ESM::Position pos, bool adjustPos);
@@ -153,6 +188,10 @@ namespace MWWorld
         void preloadSpells();
 
         MWWorld::Ptr getFocusObject(float maxDistance, bool ignorePlayer = true);
+        /// Task 0275: picks a living neutral actor the crosshair ray crosses when the rendered ray ended on something
+        /// that cannot be activated (see neutralpick.hpp).
+        void pickNeutralActorBehindObstacle(
+            Ptr& focusObject, bool rayHit, const vsg::vec3& hitPoint, float maxDistance, float camDist);
 
         void PCDropped(const Ptr& item);
 
@@ -161,10 +200,33 @@ namespace MWWorld
         void processDoors(float duration);
         ///< Run physics simulation and modify \a world accordingly.
 
-        void doPhysics(float duration, osg::Timer_t frameStart, unsigned int frameNumber, osg::Stats& stats);
+        void doPhysics(float duration);
         ///< Run physics simulation and modify \a world accordingly.
 
+        /// Task 0211: tells the game pack rules where the player stands (neutral worlds only).
+        void notifyNeutralPlayerPlace();
+
         void updateNavigator();
+        // Task 0174 (S5-5): death ragdolls of neutral actors (doPhysics).
+        void startNeutralRagdoll(const MWWorld::Ptr& ptr);
+        void updateNeutralGaze(); // task 0445
+        void updateNeutralGestures(); // task 0452
+        void startNeutralGesture(
+            const Ptr& ptr, NeutralGestureState& state, std::uint8_t emotion, const std::string& named);
+        void updateNeutralRagdolls();
+        // Task 0263: the pose a settled death ragdoll ended in is kept (and saved), and a corpse the pack puts back
+        // after a load is drawn in it with no ragdoll.
+        bool neutralCorpseKey(const MWWorld::Ptr& ptr, std::string& gameId, std::uint32_t& placement) const;
+        bool restoreNeutralCorpsePose(const MWWorld::Ptr& ptr, const std::string& gameId, std::uint32_t placement);
+        void trackNeutralCorpseRest(const MWWorld::Ptr& ptr, MWPhysics::ActorRagdollHandle handle);
+        NeutralCorpsePoses mCorpsePoses;
+        struct CorpseRest
+        {
+            unsigned mFrames = 0; ///< consecutive updates with every body asleep
+            bool mCaptured = false; ///< the pose was kept (or could not be)
+            bool mSeen = false; ///< seen in this update's pass, for the sweep
+        };
+        std::unordered_map<const MWWorld::LiveCellRefBase*, CorpseRest> mCorpseRest;
 
         void updateNavigatorObject(
             const MWPhysics::Object& object, const DetourNavigator::UpdateGuard* navigatorUpdateGuard = nullptr);
@@ -174,7 +236,7 @@ namespace MWWorld
         void fillGlobalVariables();
 
         void loadContentFiles(const Files::Collections& fileCollections, const std::vector<std::string>& content,
-            ToUTF8::Utf8Encoder* encoder, Loading::Listener* listener);
+            ToUTF8::Utf8Encoder* encoder, MWState::Loading& state);
 
         void loadGroundcoverFiles(const Files::Collections& fileCollections,
             const std::vector<std::string>& groundcoverFiles, ToUTF8::Utf8Encoder* encoder,
@@ -183,7 +245,7 @@ namespace MWWorld
         float feetToGameUnits(float feet);
 
         MWWorld::ConstPtr getClosestMarker(const MWWorld::ConstPtr& ptr, const ESM::RefId& id);
-        MWWorld::ConstPtr getClosestMarkerFromExteriorPosition(const osg::Vec3f& worldPos, const ESM::RefId& id);
+        MWWorld::ConstPtr getClosestMarkerFromExteriorPosition(const vsg::vec3& worldPos, const ESM::RefId& id);
 
     public:
         WorldModel& getWorldModel() { return mWorldModel; }
@@ -193,16 +255,10 @@ namespace MWWorld
         void addContainerScripts(const Ptr& reference, CellStore* cell) override;
         void removeContainerScripts(const Ptr& reference) override;
 
-        World(Resource::ResourceSystem* resourceSystem, int activationDistanceOverride, const std::string& startCell,
-            const std::filesystem::path& userDataPath);
-
-        void loadData(const Files::Collections& fileCollections, const std::vector<std::string>& contentFiles,
-            const std::vector<std::string>& groundcoverFiles, ToUTF8::Utf8Encoder* encoder,
-            Loading::Listener* listener);
-
-        // Must be called after `loadData`.
-        void init(Debug::Level maxRecastLogLevel, osgViewer::Viewer* viewer, osg::ref_ptr<osg::Group> rootNode,
-            SceneUtil::WorkQueue* workQueue, SceneUtil::UnrefQueue& unrefQueue);
+        World(MWRender::RenderManager& render, Resource::ResourceSystem* resourceSystem,
+            const Files::Collections& fileCollections, const std::vector<std::string>& contentFiles,
+            const std::vector<std::string>& groundcoverFiles, ToUTF8::Utf8Encoder* encoder, MWState::Loading& state,
+            int activationDistanceOverride, const std::filesystem::path& userDataPath);
 
         virtual ~World();
 
@@ -216,7 +272,7 @@ namespace MWWorld
         size_t countSavedGameRecords() const override;
         size_t countSavedGameCells() const override;
 
-        void write(ESM::ESMWriter& writer, Loading::Listener& progress) const override;
+        void write(ESM::ESMWriter& writer, MWState::Loading& state) const override;
 
         void readRecord(ESM::ESMReader& reader, uint32_t type) override;
 
@@ -225,13 +281,14 @@ namespace MWWorld
 
         void setWaterHeight(const float height) override;
 
-        void rotateWorldObject(const MWWorld::Ptr& ptr, const osg::Quat& rotate) override;
+        void rotateWorldObject(const MWWorld::Ptr& ptr, const vsg::dquat& rotate) override;
 
         bool toggleWater() override;
         bool toggleWorld() override;
         bool toggleBorders() override;
 
         void adjustSky();
+        void updateSkyDate();
 
         Player& getPlayer() override;
         MWWorld::Ptr getPlayerPtr() override;
@@ -356,14 +413,14 @@ namespace MWWorld
         void undeleteObject(const Ptr& ptr) override;
 
         MWWorld::Ptr moveObject(
-            const Ptr& ptr, const osg::Vec3f& position, bool movePhysics = true, bool moveToActive = false) override;
+            const Ptr& ptr, const vsg::vec3& position, bool movePhysics = true, bool moveToActive = false) override;
         ///< @return an updated Ptr in case the Ptr's cell changes
 
-        MWWorld::Ptr moveObject(const Ptr& ptr, CellStore* newCell, const osg::Vec3f& position, bool movePhysics = true,
+        MWWorld::Ptr moveObject(const Ptr& ptr, CellStore* newCell, const vsg::vec3& position, bool movePhysics = true,
             bool keepActive = false) override;
         ///< @return an updated Ptr
 
-        MWWorld::Ptr moveObjectBy(const Ptr& ptr, const osg::Vec3f& vec, bool moveToActive) override;
+        MWWorld::Ptr moveObjectBy(const Ptr& ptr, const vsg::vec3& vec, bool moveToActive) override;
         ///< @return an updated Ptr
 
         void scaleObject(const Ptr& ptr, float scale, bool force = false) override;
@@ -372,7 +429,7 @@ namespace MWWorld
         /// @note Rotations via this method use a different rotation order than the initial rotations in the CS. This
         /// could be considered a bug, but is needed for MW compatibility.
         /// \param adjust indicates rotation should be set or adjusted
-        void rotateObject(const Ptr& ptr, const osg::Vec3f& rot,
+        void rotateObject(const Ptr& ptr, const vsg::vec3& rot,
             MWBase::RotationFlags flags = MWBase::RotationFlag_inverseOrder) override;
 
         MWWorld::Ptr placeObject(
@@ -388,15 +445,16 @@ namespace MWWorld
 
         float getMaxActivationDistance() const override;
 
-        void queueMovement(const Ptr& ptr, const osg::Vec3f& velocity) override;
+        void queueMovement(const Ptr& ptr, const vsg::vec3& velocity) override;
         ///< Queues movement for \a ptr (in local space), to be applied in the next call to
         /// doPhysics.
 
         void updateAnimatedCollisionShape(const Ptr& ptr) override;
 
+        MWPhysics::PhysicsSystem* getPhysicsSystem() const override;
         const MWPhysics::RayCastingInterface* getRayCasting() const override;
 
-        bool castRenderingRay(MWPhysics::RayCastingResult& res, const osg::Vec3f& from, const osg::Vec3f& to,
+        bool castRenderingRay(MWPhysics::RayCastingResult& res, const vsg::vec3& from, const vsg::vec3& to,
             bool ignorePlayer, bool ignoreActors, std::span<const MWWorld::Ptr> ignoreList) override;
 
         void setActorCollisionMode(const Ptr& ptr, bool internal, bool external) override;
@@ -408,12 +466,16 @@ namespace MWWorld
         ///< \return Resulting mode
 
         bool toggleRenderMode(MWRender::RenderMode mode) override;
+
+        bool spawnDebugRagdoll(const MWWorld::ConstPtr& ptr, std::string& message) override;
+        std::string textureMipsCommand(const std::string& argument) override;
+        void releaseTerrainPreload() override;
+        void removeDebugRagdoll() override;
         ///< Toggle a render mode.
         ///< \return Resulting mode
 
         void update(float duration, bool paused);
-        void updatePhysics(
-            float duration, bool paused, osg::Timer_t frameStart, unsigned int frameNumber, osg::Stats& stats);
+        void updatePhysics(float duration, bool paused);
 
         void updateFocusObject();
 
@@ -442,13 +504,13 @@ namespace MWWorld
         /// Is the head of the creature underwater?
         bool isSubmerged(const MWWorld::ConstPtr& object) const override;
         bool isSwimming(const MWWorld::ConstPtr& object) const override;
-        bool isUnderwater(const MWWorld::CellStore* cell, const osg::Vec3f& pos) const override;
+        bool isUnderwater(const MWWorld::CellStore* cell, const vsg::vec3& pos) const override;
         bool isUnderwater(const MWWorld::ConstPtr& object, const float heightRatio) const override;
         bool isWading(const MWWorld::ConstPtr& object) const override;
         bool isWaterWalkingCastableOnTarget(const MWWorld::ConstPtr& target) const override;
         bool isOnGround(const MWWorld::Ptr& ptr) const override;
 
-        osg::Matrixf getActorHeadTransform(const MWWorld::ConstPtr& actor) const override;
+        vsg::vec3 getActorHeadPosition(const MWWorld::ConstPtr& actor) const override;
 
         void togglePOV(bool force = false) override;
 
@@ -457,7 +519,7 @@ namespace MWWorld
 
         bool toggleVanityMode(bool enable) override;
 
-        MWRender::Camera* getCamera() override;
+        // MWRender::Camera* getCamera() override;
         bool vanityRotateCamera(const float* rot) override;
 
         void applyDeferredPreviewRotationToPlayer(float dt) override;
@@ -486,12 +548,12 @@ namespace MWWorld
             const MWWorld::ConstPtr& object) override; ///< @return true if the player is colliding with \a object
         bool getActorCollidingWith(
             const MWWorld::ConstPtr& object) override; ///< @return true if any actor is colliding with \a object
-        void hurtStandingActors(const MWWorld::ConstPtr& object, float dmgPerSecond) override;
+        void hurtStandingActors(const MWWorld::ConstPtr& object, float dmg) override;
         ///< Apply a health difference to any actors standing on \a object.
-        /// To hurt actors, healthPerSecond should be a positive value. For a negative value, actors will be healed.
-        void hurtCollidingActors(const MWWorld::ConstPtr& object, float dmgPerSecond) override;
+        /// To hurt actors, health should be a positive value. For a negative value, actors will be healed.
+        void hurtCollidingActors(const MWWorld::ConstPtr& object, float dmg) override;
         ///< Apply a health difference to any actors colliding with \a object.
-        /// To hurt actors, healthPerSecond should be a positive value. For a negative value, actors will be healed.
+        /// To hurt actors, health should be a positive value. For a negative value, actors will be healed.
 
         float getWindSpeed() const override;
 
@@ -504,7 +566,7 @@ namespace MWWorld
         ///< get Line of Sight (morrowind stupid implementation)
 
         float getDistToNearestRayHit(
-            const osg::Vec3f& from, const osg::Vec3f& dir, float maxDist, bool includeWater = false) override;
+            const vsg::vec3& from, const vsg::vec3& dir, float maxDist, bool includeWater = false) override;
 
         void enableActorCollision(const MWWorld::Ptr& actor, bool enable) override;
 
@@ -515,12 +577,9 @@ namespace MWWorld
         void rechargeItems(float duration, bool activeOnly);
 
         /// \todo Probably shouldn't be here
-        MWRender::Animation* getAnimation(const MWWorld::Ptr& ptr) override;
-        const MWRender::Animation* getAnimation(const MWWorld::ConstPtr& ptr) const override;
+        MWAnim::Object* getAnimation(const MWWorld::Ptr& ptr) override;
+        const MWAnim::Object* getAnimation(const MWWorld::ConstPtr& ptr) const override;
         void reattachPlayerCamera() override;
-
-        /// \todo this does not belong here
-        void screenshot(osg::Image* image, int w, int h) override;
 
         /// Find center of exterior cell above land surface
         /// \return false if exterior with given name not exists, true otherwise
@@ -562,10 +621,10 @@ namespace MWWorld
          */
         void castSpell(const MWWorld::Ptr& actor, bool manualSpell = false) override;
 
-        void launchMagicBolt(const ESM::RefId& spellId, const MWWorld::Ptr& caster, const osg::Vec3f& fallbackDirection,
+        void launchMagicBolt(const ESM::RefId& spellId, const MWWorld::Ptr& caster, const vsg::vec3& fallbackDirection,
             ESM::RefNum item) override;
-        void launchProjectile(MWWorld::Ptr& actor, MWWorld::Ptr& projectile, const osg::Vec3f& worldPos,
-            const osg::Quat& orient, MWWorld::Ptr& bow, float speed, float attackStrength) override;
+        void launchProjectile(MWWorld::Ptr& actor, MWWorld::Ptr& projectile, const vsg::vec3& worldPos,
+            const vsg::dquat& orient, MWWorld::Ptr& bow, float speed, float attackStrength) override;
         void updateProjectilesCasters() override;
 
         void applyLoopingParticles(const MWWorld::Ptr& ptr) const override;
@@ -576,13 +635,13 @@ namespace MWWorld
         // Allow NPCs to use torches?
         bool useTorches() const override;
 
-        const osg::Vec4f& getSunLightPosition() const override;
+        vsg::vec4 getSunLightPosition() const override;
         float getSunVisibility() const override;
         float getSunPercentage() const override;
 
         float getPhysicsFrameRateDt() const override;
 
-        bool findInteriorPositionInWorldSpace(const MWWorld::CellStore* cell, osg::Vec3f& result) override;
+        bool findInteriorPositionInWorldSpace(const MWWorld::CellStore* cell, vsg::vec3& result) override;
 
         /// Teleports \a ptr to the closest reference of \a id (e.g. DivineMarker, PrisonMarker, TempleMarker)
         /// @note id must be lower case
@@ -606,9 +665,9 @@ namespace MWWorld
         /// Spawn a random creature from a levelled list next to the player
         void spawnRandomCreature(const ESM::RefId& creatureList) override;
 
-        void spawnEffect(VFS::Path::NormalizedView model, const std::string& textureOverride,
-            const osg::Vec3f& worldPos, float scale = 1.f, bool isMagicVFX = true, bool useAmbientLight = true,
-            std::string_view effectId = {}, bool loop = false) override;
+        void spawnEffect(VFS::Path::NormalizedView model, const std::string& textureOverride, const vsg::vec3& worldPos,
+            float scale = 1.f, bool isMagicVFX = true, bool useAmbientLight = true, std::string_view effectId = {},
+            bool loop = false) override;
 
         void removeEffect(std::string_view effectId) override;
 
@@ -616,7 +675,7 @@ namespace MWWorld
         bool isInStorm() const override;
 
         /// @see MWWorld::WeatherManager::getStormDirection
-        osg::Vec3f getStormDirection() const override;
+        vsg::vec3 getStormDirection() const override;
 
         /// Resets all actors in the current active cells to their original location within that cell.
         void resetActors() override;
@@ -625,7 +684,7 @@ namespace MWWorld
 
         /// Return a vector aiming the actor's weapon towards a target.
         /// @note The length of the vector is the distance between actor and target.
-        osg::Vec3f aimToTarget(
+        vsg::vec3 aimToTarget(
             const MWWorld::ConstPtr& actor, const MWWorld::ConstPtr& target, bool isRangedCombat) override;
 
         bool isPlayerInJail() const override;
@@ -634,10 +693,10 @@ namespace MWWorld
         bool isPlayerTraveling() const override;
 
         /// Return terrain height at \a worldPos position.
-        float getTerrainHeightAt(const osg::Vec3f& worldPos, ESM::RefId worldspace) const override;
+        float getTerrainHeightAt(const vsg::vec3& worldPos, ESM::RefId worldspace) const override;
 
         /// Return physical or rendering half extents of the given actor.
-        osg::Vec3f getHalfExtents(const MWWorld::ConstPtr& actor, bool rendering = false) const override;
+        vsg::vec3 getHalfExtents(const MWWorld::ConstPtr& actor, bool rendering = false) const override;
 
         /// Export scene graph to a file and return the filename.
         /// \param ptr object to export scene graph for (if empty, export entire scene graph)
@@ -648,30 +707,30 @@ namespace MWWorld
 
         DetourNavigator::Navigator* getNavigator() const override;
 
-        void updateActorPath(const MWWorld::ConstPtr& actor, const std::deque<osg::Vec3f>& path,
-            const DetourNavigator::AgentBounds& agentBounds, const osg::Vec3f& start,
-            const osg::Vec3f& end) const override;
+        void updateActorPath(const MWWorld::ConstPtr& actor, const std::deque<vsg::vec3>& path,
+            const DetourNavigator::AgentBounds& agentBounds, const vsg::vec3& start,
+            const vsg::vec3& end) const override;
 
         void removeActorPath(const MWWorld::ConstPtr& actor) const override;
 
         void setNavMeshNumberToRender(const std::size_t value) override;
 
+        void setNavMeshRenderMode(Settings::NavMeshRenderMode value) override;
+
         DetourNavigator::AgentBounds getPathfindingAgentBounds(const MWWorld::ConstPtr& actor) const override;
 
         bool hasCollisionWithDoor(
-            const MWWorld::ConstPtr& door, const osg::Vec3f& position, const osg::Vec3f& destination) const override;
+            const MWWorld::ConstPtr& door, const vsg::vec3& position, const vsg::vec3& destination) const override;
 
-        bool isAreaOccupiedByOtherActor(const MWWorld::ConstPtr& actor, const osg::Vec3f& position) const override;
-
-        void reportStats(unsigned int frameNumber, osg::Stats& stats) const override;
+        bool isAreaOccupiedByOtherActor(const MWWorld::ConstPtr& actor, const vsg::vec3& position) const override;
 
         std::vector<MWWorld::Ptr> getAll(const ESM::RefId& id) override;
 
         Misc::Rng::Generator& getPrng() override;
 
-        MWRender::RenderingManager* getRenderingManager() override { return mRendering.get(); }
+        // MWRender::RenderingManager* getRenderingManager() override { return mRendering.get(); }
 
-        MWRender::PostProcessor* getPostProcessor() override;
+        MWRender::PostProcess* getPostProcess() override;
 
         DateTimeManager* getTimeManager() override { return mTimeManager.get(); }
 

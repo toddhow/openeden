@@ -20,6 +20,7 @@
 
 #include "boolsetting.hpp"
 #include "coloursetting.hpp"
+#include "configmigration.hpp"
 #include "doublesetting.hpp"
 #include "intsetting.hpp"
 #include "modifiersetting.hpp"
@@ -550,8 +551,8 @@ void CSMPrefs::State::declareSubcategory(const QString& label)
 }
 
 CSMPrefs::State::State(const Files::ConfigurationManager& configurationManager)
-    : mConfigFile("openmw-cs.cfg")
-    , mDefaultConfigFile("defaults-cs.bin")
+    : mConfigFile(configFileName)
+    , mDefaultConfigFile("defaults-cs.cfg")
     , mConfigurationManager(configurationManager)
     , mCurrentCategory(mCategories.end())
     , mIndex(std::make_unique<Settings::Index>())

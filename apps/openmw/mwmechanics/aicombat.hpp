@@ -33,7 +33,7 @@ namespace MWMechanics
         float mAttackRange;
         bool mCombatMove;
         bool mRotateMove;
-        osg::Vec3f mLastTargetPos;
+        vsg::vec3 mLastTargetPos;
         const MWWorld::CellStore* mCell;
         std::unique_ptr<Action> mCurrentAction;
         float mActionCooldown;
@@ -56,7 +56,7 @@ namespace MWMechanics
         ESM::Pathgrid::Point mFleeDest;
 
         bool mUseCustomDestination;
-        osg::Vec3f mCustomDestination;
+        vsg::vec3 mCustomDestination;
 
         AiCombatStorage();
 
@@ -114,8 +114,8 @@ namespace MWMechanics
 
         /// Transfer desired movement (from AiCombatStorage) to Actor
         void updateActorsMovement(const MWWorld::Ptr& actor, float duration, AiCombatStorage& storage);
-        void rotateActorOnAxis(const MWWorld::Ptr& actor, int axis, MWMechanics::Movement& actorMovementSettings,
-            AiCombatStorage& storage);
+        void rotateActorOnAxis(const MWWorld::Ptr& actor, float duration, int axis,
+            MWMechanics::Movement& actorMovementSettings, AiCombatStorage& storage);
     };
 
 }

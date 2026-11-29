@@ -1,24 +1,20 @@
 #include "postprocessingbindings.hpp"
-
-#include "MyGUI_LanguageManager.h"
-
-#include <components/lua/util.hpp>
-#include <components/misc/strings/format.hpp>
+#include "context.hpp"
 
 #include "../mwbase/environment.hpp"
 #include "../mwbase/world.hpp"
-#include "../mwrender/postprocessor.hpp"
+#include "../mwrender/postprocess.hpp"
 
-#include "context.hpp"
+#include <components/debug/debuglog.hpp>
+#include <components/fx/technique.hpp>
+#include <components/fx/uniformsettings.hpp>
+#include <components/misc/strings/format.hpp>
+#include <components/misc/vsgmath.hpp>
+
 #include "luamanagerimp.hpp"
-
-namespace
-{
-    std::string getLocalizedMyGUIString(std::string_view unlocalized)
-    {
-        return MyGUI::LanguageManager::getInstance().replaceTags(std::string(unlocalized)).asUTF8();
-    }
-}
+#include <vsg/maths/vec2.h>
+#include <vsg/maths/vec3.h>
+#include <vsg/maths/vec4.h>
 
 namespace MWLua
 {
@@ -35,11 +31,19 @@ namespace sol
 
 namespace MWLua
 {
+    namespace
+    {
+        MWRender::PostProcess* getPostProcess()
+        {
+            return MWBase::Environment::get().getWorld()->getPostProcess();
+        }
+    }
+
     struct Shader
     {
         std::shared_ptr<Fx::Technique> mShader;
 
-        Shader(std::shared_ptr<Fx::Technique> shader)
+        explicit Shader(std::shared_ptr<Fx::Technique> shader)
             : mShader(std::move(shader))
         {
         }
@@ -49,7 +53,8 @@ namespace MWLua
             if (!mShader)
                 return "Shader(nil)";
 
-            return Misc::StringUtils::format("Shader(%s, %s)", mShader->getName(), mShader->getFileName().value());
+            return Misc::StringUtils::format(
+                "Shader(%s, %s)", mShader->getName(), std::string(mShader->getFileName().value()));
         }
 
         enum
@@ -67,7 +72,17 @@ namespace MWLua
         return [context](const Shader& shader, const std::string& name, const T& value) {
             context.mLuaManager->addAction(
                 [=] {
-                    MWBase::Environment::get().getWorld()->getPostProcessor()->setUniform(shader.mShader, name, value);
+                    auto it = shader.mShader->findUniform(name);
+                    if (it == shader.mShader->getUniformMap().end())
+                        return;
+                    if ((*it)->mStatic)
+                    {
+                        Log(Debug::Warning)
+                            << "Attempting to set a configuration variable [" << name << "] as a uniform";
+                        return;
+                    }
+                    (*it)->setValue(value);
+                    Fx::storeValue(**it); // as OpenMW's UniformBase::setValue
                 },
                 "SetUniformShaderAction");
         };
@@ -77,8 +92,10 @@ namespace MWLua
     auto getArraySetter(const Context& context)
     {
         return [context](const Shader& shader, const std::string& name, const sol::table& table) {
-            auto targetSize
-                = MWBase::Environment::get().getWorld()->getPostProcessor()->getUniformSize(shader.mShader, name);
+            const auto uniform = shader.mShader->findUniform(name);
+            std::optional<std::size_t> targetSize;
+            if (uniform != shader.mShader->getUniformMap().end())
+                targetSize = (*uniform)->getNumElements();
 
             if (!targetSize.has_value())
                 throw std::runtime_error(Misc::StringUtils::format("Failed setting uniform array '%s'", name));
@@ -87,20 +104,23 @@ namespace MWLua
                 throw std::runtime_error(Misc::StringUtils::format(
                     "Mismatching uniform array size, got %zu expected %zu", table.size(), *targetSize));
 
-            std::vector<T> values;
+            using Value = T;
+            std::vector<Value> values;
             values.reserve(*targetSize);
 
             for (size_t i = 0; i < *targetSize; ++i)
             {
-                sol::object obj = table[LuaUtil::toLuaIndex(i)];
+                sol::object obj = table[i + 1];
                 if (!obj.is<T>())
                     throw std::runtime_error("Invalid type for uniform array");
                 values.push_back(obj.as<T>());
             }
 
             context.mLuaManager->addAction(
-                [shader, name, values = std::move(values)] {
-                    MWBase::Environment::get().getWorld()->getPostProcessor()->setUniform(shader.mShader, name, values);
+                [=] {
+                    auto it = shader.mShader->findUniform(name);
+                    if (it != shader.mShader->getUniformMap().end())
+                        (*it)->setValue(values);
                 },
                 "SetUniformShaderAction");
         };
@@ -111,91 +131,68 @@ namespace MWLua
         sol::state_view lua = context.sol();
         sol::table api(lua, sol::create);
 
-        {
-            sol::usertype<Shader> shader = lua.new_usertype<Shader>("Shader");
-            shader[sol::meta_function::to_string] = [](const Shader& self) { return self.toString(); };
+        sol::usertype<Shader> shaderType = lua.new_usertype<Shader>("Shader");
+        shaderType[sol::meta_function::to_string] = [](const Shader& shader) { return shader.toString(); };
 
-            shader["enable"] = [context](Shader& self, sol::optional<int> optPos) {
-                std::optional<int> pos = std::nullopt;
-                if (optPos)
-                    pos = optPos.value();
+        shaderType["enable"] = [context](Shader& shader, sol::optional<int> optPos) {
+            std::optional<int> pos = std::nullopt;
+            if (optPos)
+                pos = optPos.value();
 
-                if (self.mShader && self.mShader->isValid())
-                    self.mQueuedAction = Shader::Action_Enable;
+            if (shader.mShader && shader.mShader->isValid())
+                shader.mQueuedAction = Shader::Action_Enable;
 
-                context.mLuaManager->addAction([=, &self] {
-                    self.mQueuedAction = Shader::Action_None;
-
-                    if (MWBase::Environment::get().getWorld()->getPostProcessor()->enableTechnique(self.mShader, pos)
-                        == MWRender::PostProcessor::Status_Error)
-                        throw std::runtime_error("Failed enabling shader '" + self.mShader->getName() + "'");
-                });
-            };
-
-            shader["disable"] = [context](Shader& self) {
-                self.mQueuedAction = Shader::Action_Disable;
-
-                context.mLuaManager->addAction([&] {
-                    self.mQueuedAction = Shader::Action_None;
-
-                    if (MWBase::Environment::get().getWorld()->getPostProcessor()->disableTechnique(self.mShader)
-                        == MWRender::PostProcessor::Status_Error)
-                        throw std::runtime_error("Failed disabling shader '" + self.mShader->getName() + "'");
-                });
-            };
-
-            shader["isEnabled"] = [](const Shader& self) {
-                if (self.mQueuedAction == Shader::Action_Enable)
-                    return true;
-                else if (self.mQueuedAction == Shader::Action_Disable)
-                    return false;
-                return MWBase::Environment::get().getWorld()->getPostProcessor()->isTechniqueEnabled(self.mShader);
-            };
-
-            shader["name"] = sol::readonly_property(
-                [](const Shader& self) { return getLocalizedMyGUIString(self.mShader->getName()); });
-            shader["author"] = sol::readonly_property(
-                [](const Shader& self) { return getLocalizedMyGUIString(self.mShader->getAuthor()); });
-            shader["description"] = sol::readonly_property(
-                [](const Shader& self) { return getLocalizedMyGUIString(self.mShader->getDescription()); });
-            shader["version"] = sol::readonly_property(
-                [](const Shader& self) { return getLocalizedMyGUIString(self.mShader->getVersion()); });
-
-            shader["setBool"] = getSetter<bool>(context);
-            shader["setFloat"] = getSetter<float>(context);
-            shader["setInt"] = getSetter<int>(context);
-            shader["setVector2"] = getSetter<osg::Vec2f>(context);
-            shader["setVector3"] = getSetter<osg::Vec3f>(context);
-            shader["setVector4"] = getSetter<osg::Vec4f>(context);
-
-            shader["setFloatArray"] = getArraySetter<float>(context);
-            shader["setIntArray"] = getArraySetter<int>(context);
-            shader["setVector2Array"] = getArraySetter<osg::Vec2f>(context);
-            shader["setVector3Array"] = getArraySetter<osg::Vec3f>(context);
-            shader["setVector4Array"] = getArraySetter<osg::Vec4f>(context);
-        }
-
-        api["load"] = [](const std::string& name) {
-            Shader shader{ MWBase::Environment::get().getWorld()->getPostProcessor()->loadTechnique(name, false) };
-
-            if (!shader.mShader || !shader.mShader->isValid())
-                throw std::runtime_error(Misc::StringUtils::format("Failed loading shader '%s'", name));
-
-            return shader;
+            context.mLuaManager->addAction([=, &shader] {
+                shader.mQueuedAction = Shader::Action_None;
+                if (!getPostProcess()->enableTechnique(shader.mShader, pos))
+                    throw std::runtime_error("Failed enabling shader '" + shader.mShader->getName() + "'");
+            });
         };
 
-        api["getChain"] = [context]() {
-            sol::table chain(context.sol(), sol::create);
+        shaderType["disable"] = [context](Shader& shader) {
+            shader.mQueuedAction = Shader::Action_Disable;
 
-            for (const auto& shader : MWBase::Environment::get().getWorld()->getPostProcessor()->getChain())
-            {
-                // Don't expose internal shaders to the API, they should be invisible to the user
-                if (shader->getInternal())
-                    continue;
-                chain.add(Shader(shader));
-            }
+            context.mLuaManager->addAction([&] {
+                shader.mQueuedAction = Shader::Action_None;
+                getPostProcess()->disableTechnique(shader.mShader);
+            });
+        };
 
-            return chain;
+        shaderType["isEnabled"] = [](const Shader& shader) {
+            if (shader.mQueuedAction == Shader::Action_Enable)
+                return true;
+            else if (shader.mQueuedAction == Shader::Action_Disable)
+                return false;
+            return getPostProcess()->isTechniqueEnabled(shader.mShader);
+        };
+
+        shaderType["setBool"] = getSetter<bool>(context);
+        shaderType["setFloat"] = getSetter<float>(context);
+        shaderType["setInt"] = getSetter<int>(context);
+        shaderType["setVector2"] = getSetter<vsg::vec2>(context);
+        shaderType["setVector3"] = getSetter<vsg::vec3>(context);
+        shaderType["setVector4"] = getSetter<vsg::vec4>(context);
+
+        shaderType["setFloatArray"] = getArraySetter<float>(context);
+        shaderType["setIntArray"] = getArraySetter<int>(context);
+        shaderType["setVector2Array"] = getArraySetter<vsg::vec2>(context);
+        shaderType["setVector3Array"] = getArraySetter<vsg::vec3>(context);
+        shaderType["setVector4Array"] = getArraySetter<vsg::vec4>(context);
+
+        api["load"] = [](const std::string& name) {
+            MWRender::PostProcess* postProcess = getPostProcess();
+            if (!postProcess)
+                throw std::runtime_error(
+                    "Failed loading shader '" + name + "': post-processing is off ([Post Processing] enabled)");
+            Shader shader{ postProcess->loadTechnique(name) };
+
+            if (!shader.mShader || !shader.mShader->isValid())
+                throw std::runtime_error("Failed loading shader '" + name + "'");
+
+            if (!shader.mShader->getDynamic())
+                throw std::runtime_error(Misc::StringUtils::format("Shader '%s' is not marked as dynamic", name));
+
+            return shader;
         };
 
         return LuaUtil::makeReadOnly(api);

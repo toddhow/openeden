@@ -3,9 +3,11 @@
 
 #include "scenewidget.hpp"
 
+#include <memory>
 #include <string>
 
 #include "object.hpp"
+#include "scenehost.hpp"
 
 class QModelIndex;
 class QObject;
@@ -23,11 +25,21 @@ namespace CSVRender
         Q_OBJECT
 
         CSMWorld::Data& mData;
-        CSVRender::Object mObject;
+        std::string mId;
+        bool mReferenceable;
+        // Made once the view exists.
+        std::unique_ptr<CSVRender::Object> mObject;
 
     public:
         explicit PreviewWidget(
             CSMWorld::Data& worldData, const std::string& id, bool referenceable, QWidget* parent = nullptr);
+
+    protected:
+        void hostReady() override;
+
+        void frameUpdate(float dt) override;
+        bool isAnimated() const override;
+        std::vector<vsg::dvec3> getDefaultViewPositions() const override;
 
     signals:
 

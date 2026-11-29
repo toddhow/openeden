@@ -5,7 +5,7 @@
 
 #include "windowbase.hpp"
 
-#include "../mwmechanics/repair.hpp"
+#include <openeden/game/crafting.hpp>
 
 namespace MWGui
 {
@@ -18,6 +18,7 @@ namespace MWGui
     {
     public:
         Repair();
+        ~Repair();
 
         void onOpen() override;
 
@@ -39,7 +40,7 @@ namespace MWGui
 
         MyGUI::Button* mCancelButton;
 
-        MWMechanics::Repair mRepair;
+        std::unique_ptr<openeden::sdk::game::RepairSession> mRepair;
 
         void updateRepairView();
 

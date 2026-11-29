@@ -2,10 +2,7 @@
 #define OPENMW_GAME_MWGUI_MAINMENU_H
 
 #include <memory>
-#include <optional>
-#include <thread>
 
-#include "savegamedialog.hpp"
 #include "windowbase.hpp"
 
 namespace Gui
@@ -20,23 +17,9 @@ namespace VFS
 
 namespace MWGui
 {
-
     class BackgroundImage;
+    class SaveGameDialog;
     class VideoWidget;
-    class MenuVideo
-    {
-        MyGUI::ImageBox* mVideoBackground;
-        VideoWidget* mVideo;
-        std::thread mThread;
-        bool mRunning;
-
-        void run();
-
-    public:
-        MenuVideo(const VFS::Manager* vfs);
-        void resize(int w, int h);
-        ~MenuVideo();
-    };
 
     class MainMenu : public WindowBase
     {
@@ -44,16 +27,21 @@ namespace MWGui
         int mHeight;
 
         bool mHasAnimatedMenu;
+        bool mRequestedVisible = false; // task 0207: what the engine last asked (a script's menu may replace this one)
 
     public:
         MainMenu(int w, int h, const VFS::Manager* vfs, const std::string& versionDescription);
+        ~MainMenu();
 
         void onResChange(int w, int h) override;
         bool onControllerButtonEvent(const SDL_ControllerButtonEvent& arg) override;
 
         void setVisible(bool visible) override;
 
+        void onFrame(float dt) override;
+
         bool exit() override;
+        bool stretch{};
 
     private:
         const VFS::Manager* mVFS;
@@ -62,8 +50,7 @@ namespace MWGui
         MyGUI::TextBox* mVersionText;
 
         BackgroundImage* mBackground;
-
-        std::optional<MenuVideo> mVideo; // For animated main menus
+        VideoWidget* mVideo; // For animated main menus
 
         std::map<std::string, Gui::ImageButton*, std::less<>> mButtons;
 

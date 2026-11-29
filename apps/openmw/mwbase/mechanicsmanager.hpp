@@ -10,10 +10,9 @@
 
 #include "../mwworld/ptr.hpp"
 
-namespace osg
+namespace Misc
 {
     class Stats;
-    class Vec3f;
 }
 
 namespace ESM
@@ -169,6 +168,9 @@ namespace MWBase
         virtual void forceStateUpdate(const MWWorld::Ptr& ptr) = 0;
         ///< Forces an object to refresh its animation state.
 
+        /// The cmStyle console command (task 0053): describes or changes the CreativeMotion style of an actor.
+        virtual std::string cmStyleCommand(const MWWorld::Ptr& ptr, std::string_view argument) = 0;
+
         virtual bool playAnimationGroup(
             const MWWorld::Ptr& ptr, std::string_view groupName, int mode, uint32_t number = 1, bool scripted = false)
             = 0;
@@ -219,12 +221,11 @@ namespace MWBase
         virtual bool toggleAI() = 0;
         virtual bool isAIActive() = 0;
 
-        virtual void getObjectsInRange(const osg::Vec3f& position, float radius, std::vector<MWWorld::Ptr>& objects)
-            = 0;
-        virtual void getActorsInRange(const osg::Vec3f& position, float radius, std::vector<MWWorld::Ptr>& objects) = 0;
+        virtual void getObjectsInRange(const vsg::vec3& position, float radius, std::vector<MWWorld::Ptr>& objects) = 0;
+        virtual void getActorsInRange(const vsg::vec3& position, float radius, std::vector<MWWorld::Ptr>& objects) = 0;
 
         /// Check if there are actors in selected range
-        virtual bool isAnyActorInRange(const osg::Vec3f& position, float radius) = 0;
+        virtual bool isAnyActorInRange(const vsg::vec3& position, float radius) = 0;
 
         /// Returns the list of actors which are siding with the given actor in fights
         /**ie AiFollow or AiEscort is active and the target is the actor **/
@@ -303,7 +304,7 @@ namespace MWBase
         virtual bool isRunning(const MWWorld::Ptr& ptr) = 0;
         virtual bool isSneaking(const MWWorld::Ptr& ptr) = 0;
 
-        virtual void reportStats(unsigned int frameNumber, osg::Stats& stats) const = 0;
+        virtual void reportStats(unsigned int frameNumber, Misc::Stats& stats) const = 0;
 
         virtual int getGreetingTimer(const MWWorld::Ptr& ptr) const = 0;
         virtual float getAngleToPlayer(const MWWorld::Ptr& ptr) const = 0;

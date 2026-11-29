@@ -10,15 +10,14 @@
 #include <components/esm3/loadlevlist.hpp>
 #include <components/misc/strings/algorithm.hpp>
 #include <components/misc/strings/lower.hpp>
-#include <components/sceneutil/positionattitudetransform.hpp>
 
 #include "../mwbase/environment.hpp"
 #include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
 
 #include "../mwmechanics/levelledlist.hpp"
-#include "../mwmechanics/recharge.hpp"
 #include "../mwmechanics/spellutil.hpp"
+#include "craftingrules.hpp"
 
 #include "class.hpp"
 #include "esmstore.hpp"
@@ -416,8 +415,6 @@ MWWorld::ContainerStoreIterator MWWorld::ContainerStore::add(
     MWBase::Environment::get().getWorldModel()->registerPtr(item);
 
     // we may have copied an item from the world, so reset a few things first
-    item.getRefData().setBaseNode(
-        nullptr); // Especially important, otherwise scripts on the item could think that it's actually in a cell
     ESM::Position pos;
     pos.rot[0] = 0;
     pos.rot[1] = 0;
@@ -606,7 +603,7 @@ void MWWorld::ContainerStore::rechargeItems(float duration)
     }
     for (auto& it : mRechargingItems)
     {
-        if (!MWMechanics::rechargeItem(*it.first, it.second, duration))
+        if (!MWWorld::rechargeItemOverTime(*it.first, it.second, duration))
             continue;
 
         // attempt to restack when fully recharged

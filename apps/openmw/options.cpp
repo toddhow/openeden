@@ -44,6 +44,17 @@ namespace OpenMW
             bpo::value<StringsVector>()->default_value(StringsVector(), "")->multitoken()->composing(),
             "groundcover content file(s): esm/esp, or omwgame/omwaddon");
 
+        addOption("extension",
+            bpo::value<StringsVector>()->default_value(StringsVector(), "")->multitoken()->composing(),
+            "OpenEden extension ID(s) to enable; adds to the extension= lines in openmw.cfg");
+
+        addOption("game", bpo::value<std::string>()->default_value(""),
+            "ID of the OpenEden game pack of this session (a pack of kind \"game\"); one per session, recorded in "
+            "saves");
+
+        addOption("no-extensions", bpo::value<bool>()->implicit_value(true)->default_value(false),
+            "load no OpenEden extensions, whatever is enabled");
+
         addOption("no-sound", bpo::value<bool>()->implicit_value(true)->default_value(false), "disable all sounds");
 
         addOption("script-all", bpo::value<bool>()->implicit_value(true)->default_value(false),
@@ -73,6 +84,59 @@ namespace OpenMW
 
         addOption("new-game", bpo::value<bool>()->implicit_value(true)->default_value(false),
             "run new game sequence (ignored if skip-menu=0)");
+
+        addOption("auto-screenshot", bpo::value<unsigned int>()->default_value(0),
+            "fire a screenshot after this many frames of Running state (0 = disabled)");
+
+        addOption("auto-quit", bpo::value<unsigned int>()->default_value(0),
+            "request quit after this many frames of Running state (0 = disabled)");
+
+        addOption("bake-gi", bpo::value<std::string>()->default_value(""),
+            "bake light probes for this interior cell (needs the game data; writes openeden/probes/ and quits)");
+
+        addOption("bake-gi-exterior", bpo::value<std::string>()->default_value(""),
+            "bake the sky visibility of exterior cells, \"<x>,<y>\" or \"<x0>,<y0>:<x1>,<y1>\" (needs the game data; "
+            "writes openeden/probes/exterior/ and quits)");
+
+        addOption("bake-puddles", bpo::value<std::string>()->implicit_value("all")->default_value(""),
+            "bake the puddle map of the loaded game data into openeden/puddles/puddles.edenpak (task 0095; needs the "
+            "game data; no argument or \"all\" for every land cell, \"<x>,<y>\" or \"<x0>,<y0>:<x1>,<y1>\" to bake "
+            "those cells again; cells outside the range are kept only from a pack made with the SAME settings, so a "
+            "range bake after changing a puddle bake setting replaces the pack by one of only those cells; quits when "
+            "done; the exit code is not 0 when the bake failed)");
+
+        addOption("bake-lod-terrain", bpo::bool_switch()->default_value(false),
+            "bake the terrain tiles of the world LOD into openeden/lod/terrain.edenpak (draft layout; needs the game "
+            "data; quits when done)");
+
+        addOption("warm-shaders", bpo::value<std::string>()->default_value(""),
+            "compile the shader sets listed in a file (the lines OPENEDEN_SHADER_TRACE writes) that are not prebuilt "
+            "into the shader cache, then quit (task 0379; needs no game data)");
+
+        addOption("bake-lod-objects", bpo::bool_switch()->default_value(false),
+            "bake the object clusters of the world LOD into openeden/lod/objects.edenpak (DRAFT layout; needs the game "
+            "data; quits when done)");
+
+        addOption("analyse-bodies", bpo::bool_switch()->default_value(false),
+            "measure the stock body parts and the seams between them and write analysis/bodies.json and bodies.txt "
+            "to the folder of --bake-gi-out or the user data folder (read-only; needs the game data; quits when "
+            "done)");
+
+        addOption("bake-bodies", bpo::bool_switch()->default_value(false),
+            "build the merged body of every race and sex from the stock parts and publish them as a derived cache "
+            "in openeden/bodies of the folder of --bake-gi-out or the user data folder (DRAFT layout; needs the "
+            "game data; quits when done)");
+
+        addOption("check-bodies", bpo::bool_switch()->default_value(false),
+            "read the merged body cache back and compare it with the stock parts, writing openeden/bodies/check.txt "
+            "(read-only; needs the game data; quits when done)");
+
+        addOption("bake-gi-out", bpo::value<std::string>()->default_value(""),
+            "folder the baked probes are written to (default: the user data folder); see --bake-out");
+
+        addOption("bake-out", bpo::value<std::string>()->default_value(""),
+            "folder every bake and body analysis writes to (default: the user data folder); the older name of the "
+            "same option is --bake-gi-out");
 
         addOption("encoding", bpo::value<std::string>()->default_value("win1252"),
             "Character encoding used in OpenMW game messages:\n"

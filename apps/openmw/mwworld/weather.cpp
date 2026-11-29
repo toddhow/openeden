@@ -1,9 +1,17 @@
 #include "weather.hpp"
 
 #include <components/esm/stringrefid.hpp>
+#include <components/render/atmospheremath.hpp>
+#include <components/render/covermath.hpp>
+#include <components/render/lightningbolt.hpp>
+#include <components/render/lightningmath.hpp>
+#include <components/render/sunmath.hpp>
+#include <components/render/wetnessmath.hpp>
 #include <components/settings/values.hpp>
 
+#include <components/misc/constants.hpp>
 #include <components/misc/rng.hpp>
+#include <components/vfs/pathutil.hpp>
 
 #include <components/esm3/esmreader.hpp>
 #include <components/esm3/esmwriter.hpp>
@@ -13,20 +21,25 @@
 #include "../mwbase/environment.hpp"
 #include "../mwbase/soundmanager.hpp"
 #include "../mwbase/world.hpp"
+#include "../mwworld/datetimemanager.hpp"
 
 #include "../mwmechanics/actorutil.hpp"
 
 #include "../mwsound/sound.hpp"
 
-#include "../mwrender/renderingmanager.hpp"
-#include "../mwrender/sky.hpp"
+#include "../mwrender/rendermanager.hpp"
+#include "../mwrender/weather.hpp"
 
 #include "cellstore.hpp"
 #include "esmstore.hpp"
+#include "neutralcellatmosphere.hpp"
+#include "neutralweather.hpp"
 #include "player.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <limits>
 
 namespace MWWorld
 {
@@ -40,22 +53,22 @@ namespace MWWorld
             return x * (1 - factor) + y * factor;
         }
         // linear interpolate between x and y based on factor.
-        osg::Vec4f lerp(const osg::Vec4f& x, const osg::Vec4f& y, float factor)
+        vsg::vec4 lerp(const vsg::vec4& x, const vsg::vec4& y, float factor)
         {
             return x * (1 - factor) + y * factor;
         }
 
-        osg::Vec3f calculateStormDirection(const std::string& particleEffect)
+        vsg::vec3 calculateStormDirection(const std::string& particleEffect)
         {
-            osg::Vec3f stormDirection = MWWorld::Weather::defaultDirection();
+            vsg::vec3 stormDirection = MWWorld::Weather::defaultDirection();
             if (particleEffect == Settings::models().mWeatherashcloud.get()
                 || particleEffect == Settings::models().mWeatherblightcloud.get())
             {
-                osg::Vec3f playerPos = MWMechanics::getPlayer().getRefData().getPosition().asVec3();
-                playerPos.z() = 0;
-                osg::Vec3f redMountainPos = osg::Vec3f(25000.f, 70000.f, 0.f);
+                vsg::vec3 playerPos = MWMechanics::getPlayer().getRefData().getPosition().asVec3();
+                playerPos.z = 0;
+                vsg::vec3 redMountainPos = vsg::vec3(25000.f, 70000.f, 0.f);
                 stormDirection = (playerPos - redMountainPos);
-                stormDirection.normalize();
+                Misc::VsgMath::normalizeInPlace(stormDirection);
             }
             return stormDirection;
         }
@@ -134,88 +147,153 @@ namespace MWWorld
     }
 
     template class MWWorld::TimeOfDayInterpolator<float>;
-    template class MWWorld::TimeOfDayInterpolator<osg::Vec4f>;
+    template class MWWorld::TimeOfDayInterpolator<vsg::vec4>;
 
-    osg::Vec3f Weather::defaultDirection()
+    vsg::vec3 Weather::defaultDirection()
     {
-        static const osg::Vec3f direction = osg::Vec3f(0.f, 1.f, 0.f);
+        static const vsg::vec3 direction = vsg::vec3(0.f, 1.f, 0.f);
         return direction;
+    }
+
+    WeatherParams weatherParamsFromFallback(const std::string& name)
+    {
+        // Exactly the keys, in the way Weather's constructor read them before task 0127.
+        const std::string p = "Weather_" + name;
+        WeatherParams out;
+        out.cloudTexture = std::string(Fallback::Map::getString(p + "_Cloud_Texture"));
+        const auto four = [&](const char* group) {
+            return std::array<vsg::vec4, 4>{ Fallback::Map::getColour(p + "_" + group + "_Sunrise_Color"),
+                Fallback::Map::getColour(p + "_" + group + "_Day_Color"),
+                Fallback::Map::getColour(p + "_" + group + "_Sunset_Color"),
+                Fallback::Map::getColour(p + "_" + group + "_Night_Color") };
+        };
+        out.sky = four("Sky");
+        out.fog = four("Fog");
+        out.ambient = four("Ambient");
+        out.sun = four("Sun");
+        out.landFogDepth = { Fallback::Map::getFloat(p + "_Land_Fog_Day_Depth"),
+            Fallback::Map::getFloat(p + "_Land_Fog_Day_Depth"), Fallback::Map::getFloat(p + "_Land_Fog_Day_Depth"),
+            Fallback::Map::getFloat(p + "_Land_Fog_Night_Depth") };
+        out.sunDiscSunsetColor = Fallback::Map::getColour(p + "_Sun_Disc_Sunset_Color");
+        out.windSpeed = Fallback::Map::getFloat(p + "_Wind_Speed");
+        out.cloudSpeed = Fallback::Map::getFloat(p + "_Cloud_Speed");
+        out.glareView = Fallback::Map::getFloat(p + "_Glare_View");
+        out.rainEntranceSpeed = Fallback::Map::getFloat(p + "_Rain_Entrance_Speed");
+        out.rainMaxRaindrops = Fallback::Map::getInt(p + "_Max_Raindrops");
+        out.rainDiameter = Fallback::Map::getFloat(p + "_Rain_Diameter");
+        out.rainThreshold = Fallback::Map::getFloat(p + "_Rain_Threshold");
+        out.rainMinHeight = Fallback::Map::getFloat(p + "_Rain_Height_Min");
+        out.rainMaxHeight = Fallback::Map::getFloat(p + "_Rain_Height_Max");
+        out.usingPrecip = Fallback::Map::getBool(p + "_Using_Precip");
+        out.cloudsMaximumPercent = Fallback::Map::getFloat(p + "_Clouds_Maximum_Percent");
+        out.transitionDelta = Fallback::Map::getFloat(p + "_Transition_Delta");
+        out.thunderFrequency = Fallback::Map::getFloat(p + "_Thunder_Frequency");
+        out.thunderThreshold = Fallback::Map::getFloat(p + "_Thunder_Threshold");
+        out.flashDecrement = Fallback::Map::getFloat(p + "_Flash_Decrement");
+        for (int i = 0; i < 4; ++i)
+            out.thunderSoundId[i] = std::string(Fallback::Map::getString(p + "_Thunder_Sound_ID_" + std::to_string(i)));
+        // Only the weathers with precipitation have this key (Fallback::Map throws for another one): as before.
+        if (out.usingPrecip)
+            out.rainLoopSoundId = std::string(Fallback::Map::getString(p + "_Rain_Loop_Sound_ID"));
+        out.ambientLoopSoundId = std::string(Fallback::Map::getString(p + "_Ambient_Loop_Sound_ID"));
+        return out;
+    }
+
+    WeatherManagerParams weatherManagerParamsFromFallback()
+    {
+        WeatherManagerParams out;
+        out.sunriseTime = Fallback::Map::getFloat("Weather_Sunrise_Time");
+        out.sunsetTime = Fallback::Map::getFloat("Weather_Sunset_Time");
+        out.sunriseDuration = Fallback::Map::getFloat("Weather_Sunrise_Duration");
+        out.sunsetDuration = Fallback::Map::getFloat("Weather_Sunset_Duration");
+        out.sunPreSunsetTime = Fallback::Map::getFloat("Weather_Sun_Pre-Sunset_Time");
+        out.hoursBetweenWeatherChanges = Fallback::Map::getFloat("Weather_Hours_Between_Weather_Changes");
+        out.rainSpeed = Fallback::Map::getFloat("Weather_Precip_Gravity");
+        out.underwaterFog = { Fallback::Map::getFloat("Water_UnderwaterSunriseFog"),
+            Fallback::Map::getFloat("Water_UnderwaterDayFog"), Fallback::Map::getFloat("Water_UnderwaterSunsetFog"),
+            Fallback::Map::getFloat("Water_UnderwaterNightFog") };
+        for (const char* type : { "Sky", "Ambient", "Fog", "Sun" })
+        {
+            const std::string t = std::string("Weather_") + type;
+            out.transitions[type] = { Fallback::Map::getFloat(t + "_Pre-Sunrise_Time"),
+                Fallback::Map::getFloat(t + "_Post-Sunrise_Time"), Fallback::Map::getFloat(t + "_Pre-Sunset_Time"),
+                Fallback::Map::getFloat(t + "_Post-Sunset_Time") };
+        }
+        out.starsPostSunsetStart = Fallback::Map::getFloat("Weather_Stars_Post-Sunset_Start");
+        out.starsPreSunriseFinish = Fallback::Map::getFloat("Weather_Stars_Pre-Sunrise_Finish");
+        out.starsFadingDuration = Fallback::Map::getFloat("Weather_Stars_Fading_Duration");
+        return out;
     }
 
     Weather::Weather(ESM::RefId id, int scriptId, const std::string& name, float stormWindSpeed, float rainSpeed,
         float dlFactor, float dlOffset, const std::string& particleEffect)
+        : Weather(id, scriptId, name, stormWindSpeed, rainSpeed, dlFactor, dlOffset, particleEffect,
+            weatherParamsFromFallback(name))
+    {
+    }
+
+    Weather::Weather(ESM::RefId id, int scriptId, const std::string& name, float stormWindSpeed, float rainSpeed,
+        float dlFactor, float dlOffset, const std::string& particleEffect, const WeatherParams& params)
         : mId(id)
         , mScriptId(scriptId)
         , mName(name)
-        , mCloudTexture(Fallback::Map::getString("Weather_" + name + "_Cloud_Texture"))
-        , mSkyColor(Fallback::Map::getColour("Weather_" + name + "_Sky_Sunrise_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Sky_Day_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Sky_Sunset_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Sky_Night_Color"))
-        , mFogColor(Fallback::Map::getColour("Weather_" + name + "_Fog_Sunrise_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Fog_Day_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Fog_Sunset_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Fog_Night_Color"))
-        , mAmbientColor(Fallback::Map::getColour("Weather_" + name + "_Ambient_Sunrise_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Ambient_Day_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Ambient_Sunset_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Ambient_Night_Color"))
-        , mSunColor(Fallback::Map::getColour("Weather_" + name + "_Sun_Sunrise_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Sun_Day_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Sun_Sunset_Color"),
-              Fallback::Map::getColour("Weather_" + name + "_Sun_Night_Color"))
-        , mLandFogDepth(Fallback::Map::getFloat("Weather_" + name + "_Land_Fog_Day_Depth"),
-              Fallback::Map::getFloat("Weather_" + name + "_Land_Fog_Day_Depth"),
-              Fallback::Map::getFloat("Weather_" + name + "_Land_Fog_Day_Depth"),
-              Fallback::Map::getFloat("Weather_" + name + "_Land_Fog_Night_Depth"))
-        , mSunDiscSunsetColor(Fallback::Map::getColour("Weather_" + name + "_Sun_Disc_Sunset_Color"))
-        , mWindSpeed(Fallback::Map::getFloat("Weather_" + name + "_Wind_Speed"))
-        , mCloudSpeed(Fallback::Map::getFloat("Weather_" + name + "_Cloud_Speed"))
-        , mGlareView(Fallback::Map::getFloat("Weather_" + name + "_Glare_View"))
+        , mCloudTexture(params.cloudTexture)
+        , mSkyColor(params.sky[0], params.sky[1], params.sky[2], params.sky[3])
+        , mFogColor(params.fog[0], params.fog[1], params.fog[2], params.fog[3])
+        , mAmbientColor(params.ambient[0], params.ambient[1], params.ambient[2], params.ambient[3])
+        , mSunColor(params.sun[0], params.sun[1], params.sun[2], params.sun[3])
+        , mLandFogDepth(params.landFogDepth[0], params.landFogDepth[1], params.landFogDepth[2], params.landFogDepth[3])
+        , mSunDiscSunsetColor(params.sunDiscSunsetColor)
+        , mWindSpeed(params.windSpeed)
+        , mCloudSpeed(params.cloudSpeed)
+        , mGlareView(params.glareView)
         , mIsStorm(mWindSpeed > stormWindSpeed)
         , mRainSpeed(rainSpeed)
-        , mRainEntranceSpeed(Fallback::Map::getFloat("Weather_" + name + "_Rain_Entrance_Speed"))
-        , mRainMaxRaindrops(Fallback::Map::getInt("Weather_" + name + "_Max_Raindrops"))
-        , mRainDiameter(Fallback::Map::getFloat("Weather_" + name + "_Rain_Diameter"))
-        , mRainThreshold(Fallback::Map::getFloat("Weather_" + name + "_Rain_Threshold"))
-        , mRainMinHeight(Fallback::Map::getFloat("Weather_" + name + "_Rain_Height_Min"))
-        , mRainMaxHeight(Fallback::Map::getFloat("Weather_" + name + "_Rain_Height_Max"))
+        , mRainEntranceSpeed(params.rainEntranceSpeed)
+        , mRainMaxRaindrops(params.rainMaxRaindrops)
+        , mRainDiameter(params.rainDiameter)
+        , mRainThreshold(params.rainThreshold)
+        , mRainMinHeight(params.rainMinHeight)
+        , mRainMaxHeight(params.rainMaxHeight)
         , mParticleEffect(particleEffect)
-        , mRainEffect(Fallback::Map::getBool("Weather_" + name + "_Using_Precip") ? "meshes\\raindrop.nif" : "")
+        , mRainEffect(params.usingPrecip ? "raindrop.nif" : "")
         , mStormDirection(Weather::defaultDirection())
-        , mCloudsMaximumPercent(Fallback::Map::getFloat("Weather_" + name + "_Clouds_Maximum_Percent"))
-        , mTransitionDelta(Fallback::Map::getFloat("Weather_" + name + "_Transition_Delta"))
-        , mThunderFrequency(Fallback::Map::getFloat("Weather_" + name + "_Thunder_Frequency"))
-        , mThunderThreshold(Fallback::Map::getFloat("Weather_" + name + "_Thunder_Threshold"))
-        , mFlashDecrement(Fallback::Map::getFloat("Weather_" + name + "_Flash_Decrement"))
+        , mCloudsMaximumPercent(params.cloudsMaximumPercent)
+        , mTransitionDelta(params.transitionDelta)
+        , mThunderFrequency(params.thunderFrequency)
+        , mThunderThreshold(params.thunderThreshold)
+        , mFlashDecrement(params.flashDecrement)
         , mFlashBrightness(0.0f)
     {
         mDL.FogFactor = dlFactor;
         mDL.FogOffset = dlOffset;
-        mThunderSoundID[0]
-            = ESM::RefId::stringRefId(Fallback::Map::getString("Weather_" + name + "_Thunder_Sound_ID_0"));
-        mThunderSoundID[1]
-            = ESM::RefId::stringRefId(Fallback::Map::getString("Weather_" + name + "_Thunder_Sound_ID_1"));
-        mThunderSoundID[2]
-            = ESM::RefId::stringRefId(Fallback::Map::getString("Weather_" + name + "_Thunder_Sound_ID_2"));
-        mThunderSoundID[3]
-            = ESM::RefId::stringRefId(Fallback::Map::getString("Weather_" + name + "_Thunder_Sound_ID_3"));
+        mExtraClouds = params.extraClouds;
+        mImageSpace = params.imageSpace;
+        mSounds = params.sounds;
+        for (size_t i = 0; i < mThunderSoundID.size(); ++i)
+            mThunderSoundID[i] = ESM::RefId::stringRefId(params.thunderSoundId[i]);
 
         if (!mRainEffect.empty()) // NOTE: in vanilla, the weathers with rain seem to be hardcoded; changing
                                   // Using_Precip has no effect
         {
-            mRainLoopSoundID
-                = ESM::RefId::stringRefId(Fallback::Map::getString("Weather_" + name + "_Rain_Loop_Sound_ID"));
+            mRainLoopSoundID = ESM::RefId::stringRefId(params.rainLoopSoundId);
             if (mRainLoopSoundID.empty()) // default to "rain" if not set
                 mRainLoopSoundID = ESM::RefId::stringRefId("rain");
             else if (mRainLoopSoundID == "None")
                 mRainLoopSoundID = ESM::RefId();
         }
 
-        mAmbientLoopSoundID
-            = ESM::RefId::stringRefId(Fallback::Map::getString("Weather_" + name + "_Ambient_Loop_Sound_ID"));
+        mAmbientLoopSoundID = ESM::RefId::stringRefId(params.ambientLoopSoundId);
         if (mAmbientLoopSoundID == "None")
             mAmbientLoopSoundID = ESM::RefId();
+        mAmbientCube = params.ambientCube;
+        if (params.fogNear)
+            mFogNearColor = TimeOfDayInterpolator<vsg::vec4>(
+                (*params.fogNear)[0], (*params.fogNear)[1], (*params.fogNear)[2], (*params.fogNear)[3]);
+        mAurora = params.aurora;
+        if (params.volumetric)
+            mVolumetric = TimeOfDayInterpolator<vsg::vec4>(
+                (*params.volumetric)[0], (*params.volumetric)[1], (*params.volumetric)[2], (*params.volumetric)[3]);
     }
 
     float Weather::transitionDelta() const
@@ -233,6 +311,32 @@ namespace MWWorld
 
     float Weather::calculateThunder(const float transitionRatio, const float elapsedSeconds, const bool isPaused)
     {
+        // Thunder a game pack's weather struck earlier is heard when its delay is over.
+        if (!isPaused && mDelayedThunder.size() > 0)
+        {
+            NeutralWeatherSound::DelayedThunder::Due due[NeutralWeatherSound::kMaxPendingThunder];
+            const std::size_t count
+                = mDelayedThunder.advance(elapsedSeconds, due, NeutralWeatherSound::kMaxPendingThunder);
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                if (mSounds.thunder.empty())
+                {
+                    // Morrowind's thunder (task 0094 stage W3): the delayed vanilla sound call.
+                    Log(Debug::Info) << "Weather: thunder " << std::min(due[i].distanceIndex, 3u)
+                                     << " heard after its delay (" << mName << ")";
+                    MWBase::Environment::get().getSoundManager()->playSound(
+                        mThunderSoundID[std::min(due[i].distanceIndex, 3u)], 1.0, 1.0);
+                    continue;
+                }
+                const std::string& file = NeutralWeatherSound::pickFile(mSounds.thunder, due[i].fileIndex);
+                const float volume = NeutralWeatherSound::thunderVolume(due[i].volume, due[i].distanceIndex);
+                Log(Debug::Info) << "Neutral weather sound: thunder " << mSounds.thunder.name << " " << file
+                                 << " distance " << due[i].distanceIndex << " volume " << volume << " (" << mName
+                                 << ")";
+                if (!file.empty())
+                    MWBase::Environment::get().getSoundManager()->playSound(VFS::Path::Normalized(file), volume, 1.0f);
+            }
+        }
         // When paused, the flash brightness remains the same and no new strikes can occur.
         if (!isPaused)
         {
@@ -254,6 +358,15 @@ namespace MWWorld
         }
 
         return mFlashBrightness;
+    }
+
+    bool Weather::takeStrike(float& strength)
+    {
+        if (mPendingStrike <= 0.f)
+            return false;
+        strength = mPendingStrike;
+        mPendingStrike = 0.f;
+        return true;
     }
 
     inline void Weather::flashDecrement(const float elapsedSeconds)
@@ -284,7 +397,33 @@ namespace MWWorld
         unsigned int distance = Misc::Rng::rollDice(4, prng);
         // Flash brightness appears additive, since if multiple strikes occur, it takes longer for it to decay to 0.
         mFlashBrightness += 1 - (distance * 0.25f);
-        MWBase::Environment::get().getSoundManager()->playSound(mThunderSoundID[distance], 1.0, 1.0);
+        mPendingStrike = std::max(mPendingStrike, Render::Lightning::strikeStrength(distance));
+        // Task 0094 stage W0: observed only, no random draw. The serial is a process-wide counter (not saved).
+        static std::uint32_t sStrikeSerial = 0;
+        ++mStrikeTotal;
+        mLastStrikeDistance = distance;
+        mLastStrikeSerial = ++sStrikeSerial;
+        if (!mSounds.thunder.empty())
+        {
+            // A game pack's thunder is a file heard after the flash (NeutralWeatherSound::thunderDelaySeconds), and the
+            // files take turns: no random number is drawn for them. Morrowind's weathers have none of this.
+            const std::uint32_t counter = mStrikeCounter++;
+            if (!mDelayedThunder.push(
+                    NeutralWeatherSound::thunderDelaySeconds(distance), counter, mSounds.thunder.volume, distance))
+                Log(Debug::Verbose) << "Neutral weather sound: thunder dropped, " << mName << " has too much waiting";
+        }
+        else if (mThunderDelay)
+        {
+            // Task 0094 stage W3: the sound call moves later, by the distance of the bolt over the speed of sound
+            // (Render::LightningBolt::thunderDelayFor: a hash of the strike's serial and distance index, the same
+            // place the bolt is drawn at). No random draw; a full queue plays the sound at once.
+            const float delay
+                = Render::LightningBolt::thunderDelayFor(Render::Lightning::defaultSeed, mLastStrikeSerial, distance);
+            if (!mDelayedThunder.push(delay, distance, 1.0f, distance))
+                MWBase::Environment::get().getSoundManager()->playSound(mThunderSoundID[distance], 1.0, 1.0);
+        }
+        else
+            MWBase::Environment::get().getSoundManager()->playSound(mThunderSoundID[distance], 1.0, 1.0);
     }
 
     RegionWeather::RegionWeather(const ESM::Region& region)
@@ -299,11 +438,15 @@ namespace MWWorld
     {
     }
 
+    RegionWeather::RegionWeather(std::vector<uint8_t> chances)
+        : mWeather(invalidWeatherID)
+        , mChances(std::move(chances))
+    {
+    }
+
     RegionWeather::operator ESM::RegionWeatherState() const
     {
-        ESM::RegionWeatherState state = { mWeather, mChances };
-
-        return state;
+        return { mWeather, mChances };
     }
 
     void RegionWeather::setChances(const std::vector<uint8_t>& chances)
@@ -595,20 +738,32 @@ namespace MWWorld
             return 0.0f;
     }
 
-    WeatherManager::WeatherManager(MWRender::RenderingManager& rendering, MWWorld::ESMStore& store)
+    WeatherManager::WeatherManager(
+        MWRender::RenderManager& rendering, MWWorld::ESMStore& store, const NeutralWeatherSetup* neutral)
+        : WeatherManager(
+            rendering, store, neutral, neutral != nullptr ? neutral->manager : weatherManagerParamsFromFallback())
+    {
+    }
+
+    WeatherManager::WeatherManager(MWRender::RenderManager& rendering, MWWorld::ESMStore& store,
+        const NeutralWeatherSetup* neutral, WeatherManagerParams params)
         : mStore(store)
         , mRendering(rendering)
-        , mSunriseTime(Fallback::Map::getFloat("Weather_Sunrise_Time"))
-        , mSunsetTime(Fallback::Map::getFloat("Weather_Sunset_Time"))
-        , mSunriseDuration(Fallback::Map::getFloat("Weather_Sunrise_Duration"))
-        , mSunsetDuration(Fallback::Map::getFloat("Weather_Sunset_Duration"))
-        , mSunPreSunsetTime(Fallback::Map::getFloat("Weather_Sun_Pre-Sunset_Time"))
+        , mRegionProvider(neutral != nullptr ? neutral->regions : nullptr)
+        , mSunriseTime(params.sunriseTime)
+        , mSunsetTime(params.sunsetTime)
+        , mSunriseDuration(params.sunriseDuration)
+        , mSunsetDuration(params.sunsetDuration)
+        , mSunPreSunsetTime(params.sunPreSunsetTime)
         , mNightFade(0, 0, 0, 1)
-        , mHoursBetweenWeatherChanges(Fallback::Map::getFloat("Weather_Hours_Between_Weather_Changes"))
-        , mRainSpeed(Fallback::Map::getFloat("Weather_Precip_Gravity"))
-        , mUnderwaterFog(Fallback::Map::getFloat("Water_UnderwaterSunriseFog"),
-              Fallback::Map::getFloat("Water_UnderwaterDayFog"), Fallback::Map::getFloat("Water_UnderwaterSunsetFog"),
-              Fallback::Map::getFloat("Water_UnderwaterNightFog"))
+        , mHoursBetweenWeatherChanges(params.hoursBetweenWeatherChanges)
+        , mSunTexture(params.sunTexture)
+        , mSunGlareTexture(params.sunGlareTexture)
+        , mMasserAvailable(params.masser)
+        , mSecundaAvailable(params.secunda)
+        , mRainSpeed(params.rainSpeed)
+        , mUnderwaterFog(
+              params.underwaterFog[0], params.underwaterFog[1], params.underwaterFog[2], params.underwaterFog[3])
         , mWeatherSettings()
         , mMasser("Masser")
         , mSecunda("Secunda")
@@ -635,15 +790,13 @@ namespace MWWorld
         mTimeSettings.mDayStart = mSunriseTime + mSunriseDuration;
         mTimeSettings.mDayEnd = mSunsetTime;
 
-        mTimeSettings.addSetting("Sky");
-        mTimeSettings.addSetting("Ambient");
-        mTimeSettings.addSetting("Fog");
-        mTimeSettings.addSetting("Sun");
+        for (const auto& [type, window] : params.transitions)
+            mTimeSettings.mSunriseTransitions[type] = { window[0], window[1], window[2], window[3] };
 
         // Morrowind handles stars settings differently for other ones
-        mTimeSettings.mStarsPostSunsetStart = Fallback::Map::getFloat("Weather_Stars_Post-Sunset_Start");
-        mTimeSettings.mStarsPreSunriseFinish = Fallback::Map::getFloat("Weather_Stars_Pre-Sunrise_Finish");
-        mTimeSettings.mStarsFadingDuration = Fallback::Map::getFloat("Weather_Stars_Fading_Duration");
+        mTimeSettings.mStarsPostSunsetStart = params.starsPostSunsetStart;
+        mTimeSettings.mStarsPreSunriseFinish = params.starsPreSunriseFinish;
+        mTimeSettings.mStarsFadingDuration = params.starsFadingDuration;
 
         WeatherSetting starSetting = { mTimeSettings.mStarsPreSunriseFinish,
             mTimeSettings.mStarsFadingDuration - mTimeSettings.mStarsPreSunriseFinish,
@@ -651,6 +804,24 @@ namespace MWWorld
             mTimeSettings.mStarsFadingDuration - mTimeSettings.mStarsPostSunsetStart };
 
         mTimeSettings.mSunriseTransitions["Stars"] = starSetting;
+
+        if (neutral != nullptr)
+        {
+            // OpenEden (task 0127): a game pack's weathers; the regions are made when a cell asks for them.
+            mWeatherSettings.reserve(neutral->weathers.size());
+            for (const WeatherEntry& entry : neutral->weathers)
+                addWeather(entry);
+            if (const char* forced = std::getenv("OPENEDEN_NEUTRAL_FORCE_WEATHER"); forced != nullptr && *forced != 0)
+            {
+                mForcedWeather = findWeatherByName(neutral->weathers, forced);
+                if (mForcedWeather < 0)
+                    Log(Debug::Warning) << "OPENEDEN_NEUTRAL_FORCE_WEATHER: no weather named " << forced;
+                else
+                    Log(Debug::Info) << "Neutral weather: every region starts in " << forced << " (developer aid)";
+            }
+            forceWeather(mForcedWeather >= 0 ? mForcedWeather : 0);
+            return;
+        }
 
         mWeatherSettings.reserve(10);
         // These distant land fog factor and offset values are the defaults MGE XE provides. Should be
@@ -785,14 +956,320 @@ namespace MWWorld
         return currentSpeed;
     }
 
+    // OpenEden (task 0034): replaces the sky, ambient and sun colours of a weather result with the atmosphere
+    // model's, in the way the setting `atmosphere look` says. The weather's glare (Weather_<name>_Glare_View, from
+    // the weather's record fallback) says how clear the air is. The alpha channels are kept, and the fog's
+    // distance (the weather's rule) is not touched, only its colour.
+    void WeatherManager::applyAtmosphere(MWRender::WeatherResult& result, float sunHeight) const
+    {
+        using namespace Render::Atmosphere;
+        Colours vanilla;
+        vanilla.sky = vsg::vec3(result.mSkyColor.x, result.mSkyColor.y, result.mSkyColor.z);
+        vanilla.ambient = vsg::vec3(result.mAmbientColor.x, result.mAmbientColor.y, result.mAmbientColor.z);
+        vanilla.sun = vsg::vec3(result.mSunColor.x, result.mSunColor.y, result.mSunColor.z);
+        vanilla.cloudTint = result.mCloudTint;
+        vanilla.horizon = vsg::vec3(result.mFogColor.x, result.mFogColor.y, result.mFogColor.z);
+        const float clearness = std::clamp(result.mGlareView, 0.f, 1.f);
+        const Colours out
+            = applyLook(vanilla, sunHeight, clearness, parseLook(Settings::rendering().mAtmosphereLook.get()));
+
+        const auto set = [](vsg::vec4& to, const vsg::vec3& from) { to = vsg::vec4(from.x, from.y, from.z, to.w); };
+        // The sun disc follows the sun light's change, channel by channel.
+        const auto ratio
+            = [](float now, float before) { return before > 1e-4f ? std::clamp(now / before, 0.f, 4.f) : 1.f; };
+        result.mSunDiscColor = vsg::vec4(result.mSunDiscColor.x * ratio(out.sun.x, vanilla.sun.x),
+            result.mSunDiscColor.y * ratio(out.sun.y, vanilla.sun.y),
+            result.mSunDiscColor.z * ratio(out.sun.z, vanilla.sun.z), result.mSunDiscColor.w);
+        set(result.mSkyColor, out.sky);
+        set(result.mAmbientColor, out.ambient);
+        set(result.mSunColor, out.sun);
+        set(result.mFogColor, out.horizon);
+        result.mCloudTint = out.cloudTint;
+        result.mSunElevation = sunHeight;
+    }
+
+    // OpenEden (task 0037): the ground's wetness. It heads for the rain's strength while the weather has a rain effect
+    // (rain, thunderstorm; snow and ash do not wet) and dries over `wetness dry time` seconds of game time otherwise,
+    // indoors too. It is a property of the weather and the clock only: records, scripts, sounds and saves are
+    // untouched. The renderer is told 0 indoors, where nothing rains.
+    void WeatherManager::updateWetness(float duration, bool paused, bool isExterior)
+    {
+        if (!Settings::rendering().mWetness)
+            return;
+        if (!paused)
+        {
+            const float gameSeconds
+                = duration * MWBase::Environment::get().getWorld()->getTimeManager()->getGameTimeScale();
+            // Task 0094 stage W4: with smooth transitions the target is the rain's strength on the eased factor (a
+            // light rain wets less than a downpour, and a rain to thunderstorm change does not dip).
+            const float heading = !isExterior ? 0.f
+                : Settings::rendering().mWeatherSmoothTransitions
+                ? smoothWetnessTarget()
+                : Render::Wetness::target(!mResult.mRainEffect.empty(), mResult.mPrecipitationAlpha);
+            mWetness = Render::Wetness::step(mWetness, heading, gameSeconds, Settings::rendering().mWetnessDryTime);
+        }
+        mRendering.setWetness(isExterior ? mWetness : 0.f);
+    }
+
+    // OpenEden (task 0039): the snow and ash on the ground. It builds while the weather's particles are snow (snow,
+    // blizzard) or ash (ash storm, blight), heads for nothing otherwise, melts over `cover melt time` (ash fades four
+    // times slower), indoors too. Like the wetness it is a property of the weather and the clock only: records,
+    // scripts, sounds and saves are untouched. The renderer is told nothing is there indoors.
+    void WeatherManager::updateCover(float duration, bool paused, bool isExterior)
+    {
+        if (!Settings::rendering().mCover)
+            return;
+        if (!paused)
+        {
+            const float gameSeconds
+                = duration * MWBase::Environment::get().getWorld()->getTimeManager()->getGameTimeScale();
+            const std::string& particles = mResult.mParticleEffect;
+            const auto& models = Settings::models();
+            const bool snowy = isExterior && !particles.empty()
+                && (particles == models.mWeathersnow.get().value()
+                    || particles == models.mWeatherblizzard.get().value());
+            const bool ashy = isExterior && !particles.empty()
+                && (particles == models.mWeatherashcloud.get().value()
+                    || particles == models.mWeatherblightcloud.get().value());
+            // Task 0094 stage W4: the same alpha with its ramp's ends eased.
+            const float coverAlpha = Settings::rendering().mWeatherSmoothTransitions
+                ? Render::WeatherTransition::easedAlpha(mResult.mPrecipitationAlpha)
+                : mResult.mPrecipitationAlpha;
+            mCover = Render::Cover::step(mCover, Render::Cover::kindOf(snowy, ashy), coverAlpha, gameSeconds,
+                Settings::rendering().mCoverBuildTime, Settings::rendering().mCoverMeltTime);
+        }
+        const Render::Cover::Dominant shown = Render::Cover::dominant(mCover);
+        mRendering.setCover(isExterior ? static_cast<int>(shown.kind) : 0, isExterior ? shown.amount : 0.f);
+    }
+
+    // OpenEden (task 0040): lightning as light. The vanilla thunder schedule (Weather::calculateThunder) still decides
+    // when a strike happens and plays the sound; each strike it reports starts a flash here, unless one started less
+    // than Render::Lightning::minInterval seconds ago. The flash is the capped, cold, double-flicker curve of
+    // components/render/lightningmath.hpp, and its direction a hash of the seed and the strike count. Time is the
+    // frame time added up while the game is not paused, never a wall clock. Like the vanilla flash it is not saved.
+    vsg::vec3 WeatherManager::updateLightning(const float elapsedSeconds, const bool isPaused)
+    {
+        if (!mRendering.lightningEnabled())
+            return vsg::vec3(0.f, 0.f, 0.f);
+        if (!isPaused)
+            mLightningTime += elapsedSeconds;
+        // A float of seconds loses precision over hours of play: take an hour off both clocks now and then.
+        constexpr float rebaseSeconds = 3600.f;
+        if (mLightningTime > 2.f * rebaseSeconds)
+        {
+            mLightningTime -= rebaseSeconds;
+            mFlasher.shift(rebaseSeconds);
+        }
+        for (int type : { mCurrentWeather, mNextWeather })
+        {
+            if (type < 0 || static_cast<size_t>(type) >= mWeatherSettings.size())
+                continue;
+            float strength = 0.f;
+            if (mWeatherSettings[type].takeStrike(strength))
+            {
+                if (mFlasher.strike(mLightningTime, strength))
+                    startLightningStrike(
+                        mWeatherSettings[type].lastStrikeSerial(), mWeatherSettings[type].lastStrikeDistance());
+                // Test aid of the neutral weather check (task 0127): the strikes can be counted in the log.
+                if (mRegionProvider != nullptr)
+                    Log(Debug::Info) << "Neutral weather: lightning strike " << mWeatherSettings[type].mName
+                                     << " strength " << strength << " at " << mLightningTime << " s";
+            }
+        }
+        const float setting = mRendering.lightningStrength();
+        const float debugAge = mRendering.lightningDebugAge();
+        float amount = 0.f;
+        vsg::vec3 direction;
+        if (debugAge >= 0.f)
+        {
+            // A test aid: one flash held at this age, in any exterior weather. With the visible lightning on it also
+            // holds one strike (serial 0xDEB0) of the distance `lightning debug distance`.
+            const unsigned debugDistance = static_cast<unsigned>(Settings::rendering().mLightningDebugDistance.get());
+            if (mRendering.lightningVisualsWanted()
+                && (mRendering.lightningStrikeSerial() != 0xDEB0u
+                    || mRendering.lightningStrikeDistance() != debugDistance))
+                startLightningStrike(0xDEB0u, debugDistance);
+            amount = Render::Lightning::peak(setting, 1.f) * Render::Lightning::envelope(debugAge);
+            direction = Render::Lightning::direction(Render::Lightning::defaultSeed, 0u);
+        }
+        else
+        {
+            amount = mFlasher.intensity(mLightningTime, setting);
+            direction = mFlasher.flashDirection();
+        }
+        mRendering.setLightning(amount, direction);
+        return Render::Lightning::colourAdd(amount);
+    }
+
+    // OpenEden (task 0094, stage W3): a strike whose flash is shown gets its place and bolt. The foot lies on the
+    // ground (the terrain's height there; at least sea level 0 in Morrowind) and the cloud end in the layer the
+    // volumetric clouds use. The place is a hash of the strike's serial and its vanilla distance index, so it is the
+    // same on every run and the thunder delay (Weather::lightningAndThunder) uses the same distance.
+    void WeatherManager::startLightningStrike(std::uint32_t serial, unsigned distance)
+    {
+        if (!mRendering.lightningVisualsWanted())
+            return;
+        const MWWorld::ConstPtr player = MWMechanics::getPlayer();
+        if (player.isEmpty() || player.getCell() == nullptr || !player.getCell()->isExterior())
+            return;
+        const vsg::vec3 pos(player.getRefData().getPosition().asVec3());
+        const float units = Constants::UnitsPerMeter;
+        float baseMeters = 0.f;
+        float topMeters = 0.f;
+        mRendering.cloudLayerMeters(baseMeters, topMeters);
+        // First the foot's compass place on a ground at the player's height, then the real ground under it.
+        Render::LightningBolt::Place place = Render::LightningBolt::place(
+            Render::Lightning::defaultSeed, serial, distance, baseMeters, topMeters, pos.z / units);
+        const vsg::vec3 footUnits(pos.x + place.foot.x * units, pos.y + place.foot.y * units, pos.z);
+        float ground = MWBase::Environment::get().getWorld()->getTerrainHeightAt(
+                           footUnits, player.getCell()->getCell()->getWorldSpace())
+            / units;
+        if (!Settings::game().mNeutralWorld.get())
+            ground = std::max(ground, 0.f);
+        if (!std::isfinite(ground))
+            ground = pos.z / units;
+        place = Render::LightningBolt::place(
+            Render::Lightning::defaultSeed, serial, distance, baseMeters, topMeters, ground);
+        mRendering.startLightningStrike(place, serial, distance, vsg::vec2(pos.x, pos.y));
+        Log(Debug::Info) << "Weather: lightning strike " << serial << " distance index " << distance << ", foot "
+                         << place.footDistance << " m away at " << place.azimuth << " rad, cloud end " << place.top.z
+                         << " m up, ground " << place.foot.z << " m, thunder delay "
+                         << Render::LightningBolt::thunderDelaySeconds(place.footDistance) << " s";
+    }
+
+    namespace
+    {
+        // Task 0094 stage W0/W4: what falls, from a weather result (as the cover and wetness code read it).
+        Render::WeatherState::Precipitation precipitationKindOf(const MWRender::WeatherResult& result)
+        {
+            namespace WS = Render::WeatherState;
+            const auto& models = Settings::models();
+            const std::string& particles = result.mParticleEffect;
+            if (!result.mRainEffect.empty())
+                return WS::Precipitation::Rain;
+            if (!particles.empty())
+            {
+                if (particles == models.mWeathersnow.get().value())
+                    return WS::Precipitation::Snow;
+                if (particles == models.mWeatherblizzard.get().value())
+                    return WS::Precipitation::Blizzard;
+                if (particles == models.mWeatherashcloud.get().value())
+                    return WS::Precipitation::Ash;
+                if (particles == models.mWeatherblightcloud.get().value())
+                    return WS::Precipitation::Blight;
+            }
+            return WS::Precipitation::None;
+        }
+    }
+
+    float WeatherManager::smoothWetnessTarget() const
+    {
+        namespace WT = Render::WeatherTransition;
+        if (mEndpointsValid)
+            return WT::blendedWetnessTarget(WT::wetnessTargetOf(mEndpointA.kind, mEndpointA.rainMaxRaindrops),
+                WT::wetnessTargetOf(mEndpointB.kind, mEndpointB.rainMaxRaindrops), mEndpointFactor);
+        return WT::wetnessTargetOf(precipitationKindOf(mResult), mResult.mRainMaxRaindrops);
+    }
+
+    // OpenEden (task 0094, stage W0): the weather state contract. Everything is read from what the manager already
+    // has; the one thing it adds is the observation of strikes (`Weather::strikeTotal`). It draws no random number,
+    // changes no result, allocates nothing (the debug line allocates, and only with `weather state debug`).
+    void WeatherManager::updateWeatherState(float duration, bool paused)
+    {
+        namespace WS = Render::WeatherState;
+        if (mCurrentWeather < 0 || static_cast<size_t>(mCurrentWeather) >= mWeatherSettings.size())
+            return;
+        WS::Input in;
+        in.kind = precipitationKindOf(mResult);
+        in.precipitationAlpha = mResult.mPrecipitationAlpha;
+        in.rainMaxRaindrops = mResult.mRainMaxRaindrops;
+        const int dominant = soundWeather(); // the weather past the rain threshold, as the effect and sounds choose
+        const Weather& dominantWeather = mWeatherSettings[dominant];
+        in.thunderFrequency = dominantWeather.thunderFrequency();
+        // The weather's own wind speed (the INI's 0 to 1, blended in a transition), not mResult.mWindSpeed: that one
+        // is 8 times it, wandering by the vanilla gust walk (calculateWindSpeed), and would change every frame.
+        in.windSpeed = mResult.mBaseWindSpeed;
+        const auto setWindDirection = [this](WS::Input& input, bool isStorm) {
+            if (isStorm)
+            {
+                input.windDirX = mStormDirection.x;
+                input.windDirY = mStormDirection.y;
+                input.windDirZ = mStormDirection.z;
+            }
+            else
+            {
+                input.windDirX = Render::CloudVolume::windDirection[0];
+                input.windDirY = Render::CloudVolume::windDirection[1];
+            }
+        };
+        setWindDirection(in, mResult.mIsStorm);
+        std::uint32_t total = 0;
+        for (const Weather& weather : mWeatherSettings)
+            total += weather.strikeTotal();
+        in.strikeCounter = total;
+        const Weather* struck = nullptr;
+        for (int index : { mCurrentWeather, mNextWeather })
+        {
+            if (index < 0 || static_cast<size_t>(index) >= mWeatherSettings.size())
+                continue;
+            const Weather& weather = mWeatherSettings[index];
+            if (weather.lastStrikeSerial() != 0
+                && (struck == nullptr || weather.lastStrikeSerial() > struck->lastStrikeSerial()))
+                struck = &weather;
+        }
+        in.strikeDistance = struck != nullptr ? struck->lastStrikeDistance() : 0;
+        mWeatherState = WS::derive(in);
+        // Task 0094 stage W4: the storm look comes from the two weathers' own full states blended by the eased
+        // transition factor (no dip in the middle of a rain to thunderstorm change), then slew-limited (hysteresis on
+        // rapid ChangeWeather); the visible rain keeps the vanilla alpha with its ramp's ends eased. Everything else
+        // (kind, wind, strikes) is the vanilla derivation's.
+        if (Settings::rendering().mWeatherSmoothTransitions)
+        {
+            namespace WT = Render::WeatherTransition;
+            WS::State target = mWeatherState;
+            if (mEndpointsValid)
+            {
+                WS::Input a = mEndpointA;
+                WS::Input b = mEndpointB;
+                setWindDirection(a, mResult.mIsStorm);
+                setWindDirection(b, mResult.mIsStorm);
+                target = WT::blend(WS::derive(a), WS::derive(b), mEndpointFactor);
+            }
+            else
+            {
+                WS::Input full = in;
+                full.precipitationAlpha = 1.f;
+                target = WS::derive(full);
+            }
+            const WS::State& smooth = mStormSmoother.step(target, paused ? 0.f : duration);
+            mWeatherState.storminess = smooth.storminess;
+            mWeatherState.cloud = smooth.cloud;
+            mWeatherState.intensity = WT::easedIntensityOf(in.kind, in.precipitationAlpha, in.rainMaxRaindrops);
+        }
+        mRendering.setWeatherState(mWeatherState);
+        if (Settings::rendering().mWeatherStateDebug.get()
+            && (!mWeatherStateLogged || WS::changedEnough(mLoggedWeatherState, mWeatherState)))
+        {
+            mLoggedWeatherState = mWeatherState;
+            mWeatherStateLogged = true;
+            Log(Debug::Info) << "Weather state: " << dominantWeather.mName << " " << WS::describe(mWeatherState);
+        }
+    }
+
     void WeatherManager::update(float duration, bool paused, const TimeStamp& time, bool isExterior)
     {
+        // Task 0094 stage W3 (cosmetic, off): the thunder is heard late by the bolt's distance over the speed of sound.
+        {
+            const bool thunderDelay = Settings::rendering().mLightningThunderDelay;
+            for (Weather& weather : mWeatherSettings)
+                weather.setThunderDelay(thunderDelay);
+        }
         MWWorld::ConstPtr player = MWMechanics::getPlayer();
 
         if (!paused || mFastForward)
         {
             // Add new transitions when either the player's current external region changes.
-            if (updateWeatherTime() || updateWeatherRegion(player.getCell()->getCell()->getRegion()))
+            if (updateWeatherTime() || updateWeatherRegion(regionOf(*player.getCell())))
             {
                 auto it = mRegions.find(mCurrentRegion);
                 if (it != mRegions.end())
@@ -814,7 +1291,14 @@ namespace MWWorld
 
         if (!isExterior)
         {
+            updateWetness(duration, paused, false);
+            updateCover(duration, paused, false);
+            mRendering.setLightning(0.f, vsg::vec3(0.f, 0.f, 1.f));
+            mRendering.setNightExposure(0.f, 0.f);
             mRendering.setSkyEnabled(false);
+            mRendering.setWeatherAmbientCube(
+                nullptr, vsg::vec3(0.f, 0.f, 0.f)); // task 0355 stage k: indoors, no weather
+            mRendering.setWeatherShafts(false, vsg::vec4(0.f, 0.f, 0.f, 0.f)); // task 0375
             stopSounds();
             mWindSpeed = 0.f;
             mCurrentWindSpeed = 0.f;
@@ -823,12 +1307,18 @@ namespace MWWorld
         }
 
         calculateWeatherResult(time.getHour(), duration, paused);
+        updateWetness(duration, paused, true);
+        updateCover(duration, paused, true);
 
         if (!paused)
         {
             mWindSpeed = mResult.mWindSpeed;
             mCurrentWindSpeed = mResult.mCurrentWindSpeed;
             mNextWindSpeed = mResult.mNextWindSpeed;
+            // rotate the stars by 360 degrees every 4 days
+            mAtmosphereNightRoll += MWBase::Environment::get().getWorld()->getTimeManager()->getGameTimeScale()
+                * duration * Misc::VsgMath::inDegrees(360.f) / (3600 * 96.f);
+            mRendering.getSky()->setAtmosphereNightRoll(mAtmosphereNightRoll);
         }
 
         mIsStorm = mResult.mIsStorm;
@@ -838,13 +1328,17 @@ namespace MWWorld
             && mResult.mParticleEffect != Settings::models().mWeatherashcloud.get();
 
         mStormDirection = calculateStormDirection(mResult.mParticleEffect);
-        mRendering.getSkyManager()->setStormParticleDirection(mStormDirection);
+        mRendering.getSky()->setStormParticleDirection(mStormDirection);
+        updateWeatherState(duration, paused);
 
         // disable sun during night
         if (time.getHour() >= mTimeSettings.mNightStart || time.getHour() <= mSunriseTime)
-            mRendering.getSkyManager()->sunDisable();
+            mRendering.getSky()->sunDisable();
         else
-            mRendering.getSkyManager()->sunEnable();
+            mRendering.getSky()->sunEnable();
+
+        // OpenEden (task 0034): the sun's height above the horizon, for the atmosphere model.
+        float sunHeight = 0.f;
 
         // Update the sun direction.  Run it east to west at a fixed angle from overhead.
         // The sun's speed at day and night may differ, since mSunriseTime and mNightStart
@@ -859,25 +1353,40 @@ namespace MWWorld
                 adjustedNightStart += 24.f;
 
             const bool isNight = adjustedHour >= adjustedNightStart;
+            mRendering.setNight(isNight);
             const float dayDuration = adjustedNightStart - mSunriseTime;
             const float nightDuration = 24.f - dayDuration;
 
-            float orbit;
+            double theta;
             if (!isNight)
             {
-                float t = (adjustedHour - mSunriseTime) / dayDuration;
-                orbit = 1.f - 2.f * t;
+                theta = static_cast<float>(Misc::VsgMath::PI) * (adjustedHour - mSunriseTime) / dayDuration;
             }
             else
             {
-                float t = (adjustedHour - adjustedNightStart) / nightDuration;
-                orbit = 2.f * t - 1.f;
+                theta = static_cast<float>(Misc::VsgMath::PI)
+                    - static_cast<float>(Misc::VsgMath::PI) * (adjustedHour - adjustedNightStart) / nightDuration;
             }
 
-            // Hardcoded constant from Morrowind
-            const osg::Vec3f sunDir(-400.f * orbit, 75.f, -100.f);
-            mRendering.setSunDirection(sunDir);
-            mRendering.setNight(isNight);
+            vsg::vec3 final(static_cast<float>(cos(theta)),
+                -0.268f, // approx tan( -15 degrees )
+                static_cast<float>(sin(theta)));
+            mRendering.setSunDirection(final * -1);
+            sunHeight = Render::Atmosphere::sunElevation(final, isNight);
+            mRendering.setSunElevation(sunHeight); // task 0364d1: the drawn orbit, whatever the tables say
+            // Decision 0010 answer 4: the colours follow the colour tables' hour. Only the model's input changes; the
+            // drawn sun and the light direction (set above) keep the orbit.
+            if (Settings::rendering().mSunFollowsColourTables)
+            {
+                // The sky's windows (the sky colour is what the model mostly drives): the same numbers as
+                // TimeOfDayInterpolator::getValue uses for "Sky", pre and post times included.
+                const WeatherSetting sky = mTimeSettings.getSetting("Sky");
+                const Render::Sun::TimeOfDayWindows windows{ mTimeSettings.mNightEnd - sky.mPreSunriseTime,
+                    mTimeSettings.mDayStart + sky.mPostSunriseTime, mTimeSettings.mDayEnd - sky.mPreSunsetTime,
+                    mTimeSettings.mNightStart + sky.mPostSunsetTime };
+                sunHeight = Render::Sun::tableElevation(time.getHour(), windows);
+                mRendering.setSunTableElevation(sunHeight); // task 0418: the light's twilight follows the tables
+            }
         }
 
         float underwaterFog = mUnderwaterFog.getValue(time.getHour(), mTimeSettings, "Fog");
@@ -891,17 +1400,117 @@ namespace MWWorld
         else
             glareFade = 1.f - (time.getHour() - peakHour) / (mTimeSettings.mNightStart - peakHour);
 
-        mRendering.getSkyManager()->setGlareTimeOfDayFade(glareFade);
+        mRendering.getSky()->setGlareTimeOfDayFade(glareFade);
 
-        mRendering.getSkyManager()->setMasserState(mMasser.calculateState(time));
-        mRendering.getSkyManager()->setSecundaState(mSecunda.calculateState(time));
+        mRendering.getSky()->setMasserState(mMasser.calculateState(time));
+        mRendering.getSky()->setSecundaState(mSecunda.calculateState(time));
+        // Task 0127 stage W-S4 (a game pack's weather): where each moon is, once a game hour, so that a frame can be
+        // aimed at it. The direction is the one MWRender::Moon::setState makes: (-sin az, cos az cos el, cos az sin el)
+        // for el = the rotation from the horizon and az = the rotation from north, both in degrees.
+        if (mRegionProvider != nullptr && static_cast<int>(time.getHour()) != mMoonTraceHour)
+        {
+            mMoonTraceHour = static_cast<int>(time.getHour());
+            const struct
+            {
+                const char* name;
+                const MoonModel& model;
+                bool available;
+            } moons[2] = { { "Masser", mMasser, mMasserAvailable }, { "Secunda", mSecunda, mSecundaAvailable } };
+            for (const auto& moon : moons)
+            {
+                const MWRender::MoonState state = moon.model.calculateState(time);
+                Log(Debug::Info) << "Neutral weather: moon " << moon.name << " hour " << time.getHour() << " day "
+                                 << time.getDay() << " elevation " << state.mRotationFromHorizon << " azimuth "
+                                 << state.mRotationFromNorth << " phase " << static_cast<int>(state.mPhase) << " alpha "
+                                 << state.mMoonAlpha << " shadowBlend " << state.mShadowBlend
+                                 << (moon.available ? " available" : " not in this climate");
+            }
+        }
 
-        mRendering.configureFog(
-            mResult.mFogDepth, underwaterFog, mResult.mDLFogFactor, mResult.mDLFogOffset / 100.0f, mResult.mFogColor);
-        mRendering.setAmbientColour(mResult.mAmbientColor);
-        mRendering.setSunColour(mResult.mSunColor, mResult.mSunColor, mResult.mGlareView * glareFade);
+        // OpenEden (task 0034): with the atmosphere on, the colours handed to the renderer come from the model; the
+        // weather's own result (mResult) is not changed. Off, rendered is mResult itself.
+        const MWRender::WeatherResult* rendered = &mResult;
+        if (Render::Atmosphere::useAtmosphere(Settings::rendering().mAtmosphere, Settings::rendering().mHdr))
+        {
+            mAtmosphereResult = mResult;
+            applyAtmosphere(mAtmosphereResult, sunHeight);
+            rendered = &mAtmosphereResult;
+        }
 
-        mRendering.getSkyManager()->setWeather(mResult);
+        // Task 0362 item 1: a game pack's fog starts in its near colour and ends in its far one (mFogColor, the scene's
+        // colour); the near colour goes to the object and terrain shaders. Not with the atmosphere: it changes the far
+        // colour, so the two would not belong together.
+        vsg::vec3 fogStartColour(0.f, 0.f, 0.f);
+        const bool fogGradient
+            = rendered == &mResult && rendered->mHasFogNear && Settings::game().mNeutralFogGradient.get();
+        if (fogGradient)
+            fogStartColour = vsg::vec3(rendered->mFogNearColor.x, rendered->mFogNearColor.y, rendered->mFogNearColor.z);
+        mRendering.configureFog(rendered->mFogDepth, underwaterFog, rendered->mDLFogFactor,
+            rendered->mDLFogOffset / 100.0f, rendered->mFogColor, fogGradient ? &fogStartColour : nullptr, false);
+        mRendering.setAmbientColour(rendered->mAmbientColor);
+        // Task 0355 stage k: a game pack's directional ambient. Off, or a weather with none, the renderer is told "no
+        // cube" and the flat ambient stands.
+        if (Settings::game().mNeutralWeatherAmbientCube.get() && rendered->mHasAmbientCube)
+            mRendering.setWeatherAmbientCube(&rendered->mAmbientCube, rendered->mAmbientCubeBase);
+        else
+            mRendering.setWeatherAmbientCube(nullptr, vsg::vec3(0.f, 0.f, 0.f));
+        // Task 0375: a game pack's volumetric lighting (only its weathers have one), only with the setting.
+        const bool shafts = mResult.mHasVolumetric && Settings::game().mNeutralWeatherVolumetrics.get();
+        mRendering.setWeatherShafts(shafts, mResult.mVolumetric);
+        mRendering.setSunColour(rendered->mSunColor, rendered->mSunColor * rendered->mGlareView * glareFade);
+        mRendering.getSky()->setWeather(*rendered);
+        // Task 0361 (a): a game pack's exterior is lifted by an exposure at dusk and night (neutralNightLiftStops).
+        // Only an exterior of a neutral weather writes it (an interior keeps its cell's grade); a setting of 0 writes
+        // nothing.
+        const bool nightLiftActive
+            = mRegionProvider != nullptr && isExterior && Settings::game().mNeutralWeatherNightExposure.get() > 0.f;
+        const bool weatherImageSpace = Settings::game().mNeutralWeatherImageSpace.get();
+        // Task 0375 follow-up: with auto exposure on, the lift is the exposure's night limit and is not added (the two
+        // stacked to +2.8 stops at night and lamp-lit walls burnt out).
+        const float nightShare = nightLiftActive ? TimeOfDayInterpolator<float>(1.f / 3.f, 0.f, 1.f / 3.f, 1.f)
+                                                       .getValue(time.getHour(), mTimeSettings, "Ambient")
+                                                 : 0.f;
+        mRendering.setNightExposure(
+            nightLiftActive ? Settings::game().mNeutralWeatherNightExposure.get() : 0.f, nightShare);
+        if (static const bool colourTrace = std::getenv("OPENEDEN_WEATHER_COLOUR_TRACE") != nullptr; colourTrace)
+        {
+            static int colourTraceCounter = 0;
+            if (++colourTraceCounter % 120 == 0)
+                Log(Debug::Info) << "WCOLOUR hour " << time.getHour() << " ambient " << rendered->mAmbientColor.x << " "
+                                 << rendered->mAmbientColor.y << " " << rendered->mAmbientColor.z << " sun "
+                                 << rendered->mSunColor.x << " " << rendered->mSunColor.y << " "
+                                 << rendered->mSunColor.z << " fog " << rendered->mFogColor.x << " "
+                                 << rendered->mFogColor.y << " " << rendered->mFogColor.z << " sky "
+                                 << rendered->mSkyColor.x << " " << rendered->mSkyColor.y << " "
+                                 << rendered->mSkyColor.z << " nightShare " << nightShare << " hasGrade "
+                                 << mResult.mHasGrade << " grade " << mResult.mGrade.x << " " << mResult.mGrade.y << " "
+                                 << mResult.mGrade.z << " " << mResult.mGrade.w << " tint " << mResult.mGradeTint.x
+                                 << " " << mResult.mGradeTint.y << " " << mResult.mGradeTint.z;
+            // Task 0434: the weather's ambient cube (linear, +X -X +Y -Y up down) beside the flat ambient.
+            if (mResult.mHasAmbientCube)
+                for (std::size_t face = 0; face < 6; ++face)
+                    Log(Debug::Info) << "WCUBE " << face << " " << mResult.mAmbientCube[face].x << " "
+                                     << mResult.mAmbientCube[face].y << " " << mResult.mAmbientCube[face].z;
+        }
+
+        if (weatherImageSpace || nightLiftActive)
+        {
+            const float nightLift = nightLiftActive && !mRendering.autoExposureActive()
+                ? neutralNightLiftStops(nightShare, Settings::game().mNeutralWeatherNightExposure.get())
+                : 0.f;
+            const float graded
+                = weatherImageSpace && mResult.mHasGrade ? std::log2(std::max(mResult.mGrade.x, 0.25f)) : 0.f;
+            mRendering.setImageSpaceStops(graded + nightLift);
+        }
+        // Task 0127 stage W-S3: only with the setting (a game pack's image space brightness is a linear multiplier, so
+        // its logarithm is the exposure in stops); otherwise the renderer is never told.
+        if (weatherImageSpace)
+        {
+            // Stage W-S4: the grade grade.y saturation, grade.z contrast, grade.w tint amount (ImageSpaceParams).
+            mRendering.setImageSpaceGrade(mResult.mHasGrade, mResult.mGrade.y,
+                neutralWeatherGradeContrast(mResult.mGrade.z, kContrastShareWithAveragePivot), mResult.mGrade.w,
+                mResult.mGradeTint, nightShare);
+        }
 
         // Play sounds
         if (mPlayingAmbientSoundID != mResult.mAmbientLoopSoundID)
@@ -933,11 +1542,103 @@ namespace MWWorld
         }
         else if (mRainSound)
             mRainSound->setVolume(mResult.mAmbientSoundVolume);
+
+        if (mRegionProvider != nullptr)
+            updateNeutralSounds(duration, paused);
+    }
+
+    int WeatherManager::soundWeather() const
+    {
+        if (!inTransition())
+            return mCurrentWeather;
+        // The same split as calculateTransitionResult: the weather that is going keeps its sounds until the next one's
+        // rain threshold of the transition, then the next one's take over.
+        float threshold = mWeatherSettings[mNextWeather].mRainThreshold;
+        if (threshold <= 0.f)
+            threshold = 0.5f;
+        return (1 - mTransitionFactor) < threshold ? mCurrentWeather : mNextWeather;
+    }
+
+    // Task 0127 stage W-S4: a game pack's loops and gusts. The sound manager gets files by VFS path; with no audio
+    // device it plays nothing, so the calls are logged here (Info), which is what a run without a device can show.
+    void WeatherManager::updateNeutralSounds(const float duration, const bool paused)
+    {
+        using namespace NeutralWeatherSound;
+        const int index = soundWeather();
+        if (index < 0 || static_cast<std::size_t>(index) >= mWeatherSettings.size())
+        {
+            stopNeutralSounds();
+            return;
+        }
+        const Weather& weather = mWeatherSettings[index];
+        MWBase::SoundManager* sndMgr = MWBase::Environment::get().getSoundManager();
+        const Slot* slots[3] = { &weather.mSounds.ambient, &weather.mSounds.precipitation, &weather.mSounds.wind };
+        const char* kinds[3] = { "ambient", "precipitation", "wind" };
+        for (int i = 0; i < 3; ++i)
+        {
+            NeutralLoop& loop = mNeutralLoops[i];
+            const LoopWish wish = loopWish(*slots[i], mResult.mAmbientSoundVolume);
+            if (wish.file != loop.file)
+            {
+                if (loop.sound != nullptr)
+                {
+                    sndMgr->stopSound(loop.sound);
+                    loop.sound = nullptr;
+                }
+                loop.file = wish.file;
+                if (!wish.file.empty())
+                {
+                    Log(Debug::Info) << "Neutral weather sound: " << kinds[i] << " loop " << slots[i]->name << " "
+                                     << wish.file << " volume " << wish.volume << " (" << weather.mName << ")";
+                    loop.sound = sndMgr->playSound(VFS::Path::Normalized(wish.file), wish.volume, 1.0f,
+                        MWSound::Type::Sfx, MWSound::PlayMode::Loop);
+                }
+            }
+            else if (loop.sound != nullptr)
+                loop.sound->setVolume(wish.volume);
+        }
+
+        // A wind that is not a loop blows a gust now and then, more often the stronger the weather's wind.
+        const Slot& wind = weather.mSounds.wind;
+        if (wind.empty() || wind.loop)
+        {
+            mNeutralGusts.reset();
+            return;
+        }
+        if (paused)
+            return;
+        if (mNeutralGusts.advance(duration, weather.mWindSpeed))
+        {
+            const std::string& file = pickFile(wind, mNeutralGusts.count() - 1);
+            const float volume = std::min(wind.volume * mResult.mAmbientSoundVolume, 1.f);
+            if (!file.empty() && volume > 0.f)
+            {
+                Log(Debug::Info) << "Neutral weather sound: wind gust " << wind.name << " " << file << " volume "
+                                 << volume << " (" << weather.mName << ")";
+                sndMgr->playSound(VFS::Path::Normalized(file), volume, 1.0f);
+            }
+        }
+    }
+
+    void WeatherManager::stopNeutralSounds()
+    {
+        MWBase::SoundManager* sndMgr = MWBase::Environment::get().getSoundManager();
+        for (NeutralLoop& loop : mNeutralLoops)
+        {
+            if (loop.sound != nullptr)
+                sndMgr->stopSound(loop.sound);
+            loop.sound = nullptr;
+            loop.file.clear();
+        }
+        mNeutralGusts.reset();
+        for (Weather& weather : mWeatherSettings)
+            weather.clearPendingThunder();
     }
 
     void WeatherManager::stopSounds()
     {
         MWBase::SoundManager* sndMgr = MWBase::Environment::get().getSoundManager();
+        stopNeutralSounds();
         if (mAmbientSound)
         {
             sndMgr->stopSound(mAmbientSound);
@@ -972,7 +1673,7 @@ namespace MWWorld
         return mIsStorm;
     }
 
-    osg::Vec3f WeatherManager::getStormDirection() const
+    vsg::vec3 WeatherManager::getStormDirection() const
     {
         return mStormDirection;
     }
@@ -1099,8 +1800,40 @@ namespace MWWorld
         mWeatherSettings.push_back(std::move(weather));
     }
 
+    void WeatherManager::addWeather(const WeatherEntry& entry)
+    {
+        // OpenEden (task 0127): a pack's weather. It is a storm only when the pack says so.
+        const float stormWindSpeed = entry.forceStorm ? -1.f : std::numeric_limits<float>::infinity();
+        ESM::StringRefId id(entry.name);
+        mWeatherSettings.push_back(Weather(id, static_cast<int>(mWeatherSettings.size()), entry.name, stormWindSpeed,
+            mRainSpeed, entry.dlFactor, entry.dlOffset, entry.particleEffect, entry.params));
+    }
+
+    ESM::RefId WeatherManager::regionOf(const CellStore& cell)
+    {
+        if (mRegionProvider == nullptr)
+            return cell.getCell()->getRegion();
+        const ESM::RefId key = mRegionProvider->regionOf(cell);
+        if (!key.empty() && mRegions.find(key) == mRegions.end())
+        {
+            std::vector<uint8_t> chances;
+            if (mRegionProvider->chancesOf(key, chances))
+            {
+                auto inserted = mRegions.insert(std::make_pair(key, RegionWeather(std::move(chances))));
+                // Developer aid (OPENEDEN_NEUTRAL_FORCE_WEATHER): a new region starts in the forced weather.
+                if (mForcedWeather >= 0)
+                    inserted.first->second.setWeather(mForcedWeather);
+            }
+            else
+                return ESM::RefId();
+        }
+        return key;
+    }
+
     inline void WeatherManager::importRegions()
     {
+        if (mRegionProvider != nullptr)
+            return; // a pack's regions are made when a cell asks (regionOf)
         for (const ESM::Region& region : mStore.get<ESM::Region>())
         {
             mRegions.insert(std::make_pair(region.mId, RegionWeather(region)));
@@ -1130,7 +1863,7 @@ namespace MWWorld
             auto it = mRegions.begin();
             for (; it != mRegions.end(); ++it)
             {
-                it->second.setWeather(invalidWeatherID);
+                it->second.setWeather(mForcedWeather >= 0 ? mForcedWeather : invalidWeatherID);
             }
 
             mWeatherUpdateTime += mHoursBetweenWeatherChanges;
@@ -1233,6 +1966,7 @@ namespace MWWorld
         const float gameHour, const float elapsedSeconds, const bool isPaused)
     {
         float flash = 0.0f;
+        mEndpointsValid = false;
         if (!inTransition())
         {
             calculateResult(mCurrentWeather, gameHour);
@@ -1247,9 +1981,17 @@ namespace MWWorld
                 = mWeatherSettings[mNextWeather].calculateThunder(1 - mTransitionFactor, elapsedSeconds, isPaused);
             flash = currentFlash + nextFlash;
         }
-        osg::Vec4f flashColor(flash, flash, flash, 0.0f);
+        vsg::vec4 flashColor(flash, flash, flash, 0.0f);
+        // OpenEden (task 0040): with `lightning` on, the flash is the renderer's capped, cold, double-flicker one.
+        const vsg::vec3 lightningColour = updateLightning(elapsedSeconds, isPaused);
+        if (mRendering.lightningEnabled())
+            flashColor = vsg::vec4(lightningColour.x, lightningColour.y, lightningColour.z, 0.0f);
 
+        // Task 0355 stage k: the flat ambient the weather's cube was made for, before the flash is added to it.
+        mResult.mAmbientCubeBase = vsg::vec3(mResult.mAmbientColor.x, mResult.mAmbientColor.y, mResult.mAmbientColor.z);
         mResult.mFogColor += flashColor;
+        if (mResult.mHasFogNear)
+            mResult.mFogNearColor += flashColor;
         mResult.mAmbientColor += flashColor;
         mResult.mSunColor += flashColor;
     }
@@ -1289,6 +2031,14 @@ namespace MWWorld
 
         mResult.mFogDepth = current.mLandFogDepth.getValue(gameHour, mTimeSettings, "Fog");
         mResult.mFogColor = current.mFogColor.getValue(gameHour, mTimeSettings, "Fog");
+        mResult.mHasFogNear = current.mFogNearColor.has_value();
+        if (current.mFogNearColor)
+            mResult.mFogNearColor = current.mFogNearColor->getValue(gameHour, mTimeSettings, "Fog");
+        mResult.mAuroraDriven = current.mAurora.has_value();
+        mResult.mAuroraAllowed = current.mAurora.value_or(false) ? 1.f : 0.f;
+        mResult.mHasVolumetric = current.mVolumetric.has_value();
+        if (current.mVolumetric)
+            mResult.mVolumetric = current.mVolumetric->getValue(gameHour, mTimeSettings, "Sky");
         mResult.mAmbientColor = current.mAmbientColor.getValue(gameHour, mTimeSettings, "Ambient");
         mResult.mSunColor = current.mSunColor.getValue(gameHour, mTimeSettings, "Sun");
         mResult.mSkyColor = current.mSkyColor.getValue(gameHour, mTimeSettings, "Sky");
@@ -1305,19 +2055,19 @@ namespace MWWorld
             if (preSunsetTime > 0)
                 factor = (gameHour - (mTimeSettings.mDayEnd - preSunsetTime)) / preSunsetTime;
             factor = std::min(1.f, factor);
-            mResult.mSunDiscColor = lerp(osg::Vec4f(1, 1, 1, 1), current.mSunDiscSunsetColor, factor);
+            mResult.mSunDiscColor = lerp(vsg::vec4(1, 1, 1, 1), current.mSunDiscSunsetColor, factor);
             // The SunDiscSunsetColor in the INI isn't exactly the resulting color on screen, most likely because
             // MW applied the color to the ambient term as well. After the ambient and emissive terms are added
             // together, the fixed pipeline would then clamp the total lighting to (1,1,1). A noticeable change in color
             // tone can be observed when only one of the color components gets clamped. Unfortunately that means we
             // can't use the INI color as is, have to replicate the above nonsense.
-            mResult.mSunDiscColor
-                = mResult.mSunDiscColor + osg::componentMultiply(mResult.mSunDiscColor, mResult.mAmbientColor);
+            mResult.mSunDiscColor = mResult.mSunDiscColor
+                + Misc::VsgMath::componentMultiply(mResult.mSunDiscColor, mResult.mAmbientColor);
             for (int i = 0; i < 3; ++i)
                 mResult.mSunDiscColor[i] = std::min(1.f, mResult.mSunDiscColor[i]);
         }
         else
-            mResult.mSunDiscColor = osg::Vec4f(1, 1, 1, 1);
+            mResult.mSunDiscColor = vsg::vec4(1, 1, 1, 1);
 
         if (gameHour >= mTimeSettings.mDayEnd)
         {
@@ -1325,17 +2075,63 @@ namespace MWWorld
             float fade = std::min(
                 1.f, (gameHour - mTimeSettings.mDayEnd) / (mTimeSettings.mNightStart - mTimeSettings.mDayEnd));
             fade = fade * fade;
-            mResult.mSunDiscColor.a() = 1.f - fade;
+            mResult.mSunDiscColor.a = 1.f - fade;
         }
         else if (gameHour >= mTimeSettings.mNightEnd && gameHour <= mTimeSettings.mNightEnd + mSunriseDuration / 2.f)
         {
             // sunrise
-            mResult.mSunDiscColor.a() = gameHour - mTimeSettings.mNightEnd;
+            mResult.mSunDiscColor.a = gameHour - mTimeSettings.mNightEnd;
         }
         else
-            mResult.mSunDiscColor.a() = 1;
+            mResult.mSunDiscColor.a = 1;
 
         mResult.mStormDirection = calculateStormDirection(mResult.mParticleEffect);
+
+        // Task 0127 stage W-S3 (a game pack's weather; Morrowind's weathers have none of this).
+        mResult.mSunTexture = mSunTexture;
+        mResult.mSunGlareTexture = mSunGlareTexture;
+        mResult.mMasserAvailable = mMasserAvailable;
+        mResult.mSecundaAvailable = mSecundaAvailable;
+        mResult.mLitMoons = moonsAreLit(mRegionProvider != nullptr, Settings::rendering().mLitMoons.get());
+        mResult.mExtraClouds.resize(current.mExtraClouds.size());
+        for (std::size_t i = 0; i < current.mExtraClouds.size(); ++i)
+        {
+            const ExtraCloudParams& e = current.mExtraClouds[i];
+            MWRender::ExtraCloudLayer& r = mResult.mExtraClouds[i];
+            r.mTexture = e.texture;
+            r.mAlpha = TimeOfDayInterpolator<float>(e.alpha[0], e.alpha[1], e.alpha[2], e.alpha[3])
+                           .getValue(gameHour, mTimeSettings, "Sky");
+            const vsg::vec4 tint = TimeOfDayInterpolator<vsg::vec4>(e.tint[0], e.tint[1], e.tint[2], e.tint[3])
+                                       .getValue(gameHour, mTimeSettings, "Sky");
+            r.mTint = vsg::vec3(tint.x, tint.y, tint.z);
+            r.mSpeed = e.speed;
+        }
+        // Task 0355 stage k: the weather's directional ambient at this hour, one interpolator per face (the "Ambient"
+        // transition windows, as the flat ambient colour).
+        mResult.mHasAmbientCube = current.mAmbientCube.has_value();
+        if (current.mAmbientCube)
+            for (std::size_t face = 0; face < 6; ++face)
+            {
+                const auto& f = (*current.mAmbientCube)[face];
+                const vsg::vec4 c = TimeOfDayInterpolator<vsg::vec4>(f[0], f[1], f[2], f[3])
+                                        .getValue(gameHour, mTimeSettings, "Ambient");
+                mResult.mAmbientCube[face] = vsg::vec3(c.x, c.y, c.z);
+            }
+        mResult.mHasGrade = current.mImageSpace.has_value();
+        if (current.mImageSpace)
+        {
+            const ImageSpaceParams& g = *current.mImageSpace;
+            mResult.mGrade = TimeOfDayInterpolator<vsg::vec4>(g.grade[0], g.grade[1], g.grade[2], g.grade[3])
+                                 .getValue(gameHour, mTimeSettings, "Sky");
+            const vsg::vec4 tint = TimeOfDayInterpolator<vsg::vec4>(g.tint[0], g.tint[1], g.tint[2], g.tint[3])
+                                       .getValue(gameHour, mTimeSettings, "Sky");
+            mResult.mGradeTint = vsg::vec3(tint.x, tint.y, tint.z);
+        }
+        else
+        {
+            mResult.mGrade = vsg::vec4(1.f, 1.f, 1.f, 0.f);
+            mResult.mGradeTint = vsg::vec3(1.f, 1.f, 1.f);
+        }
     }
 
     inline void WeatherManager::calculateTransitionResult(const float factor, const float gameHour)
@@ -1348,15 +2144,71 @@ namespace MWWorld
         mResult.mStormDirection = current.mStormDirection;
         mResult.mNextStormDirection = other.mStormDirection;
 
+        // Task 0094 stage W4: the two weathers at full strength, for the smooth weather state.
+        if (Settings::rendering().mWeatherSmoothTransitions)
+        {
+            const auto endpoint = [](const MWRender::WeatherResult& result, const Weather& weather) {
+                Render::WeatherState::Input input;
+                input.kind = precipitationKindOf(result);
+                input.precipitationAlpha = 1.f;
+                input.rainMaxRaindrops = result.mRainMaxRaindrops;
+                input.thunderFrequency = weather.thunderFrequency();
+                input.windSpeed = result.mBaseWindSpeed;
+                return input;
+            };
+            mEndpointA = endpoint(current, mWeatherSettings[mCurrentWeather]);
+            mEndpointB = endpoint(other, mWeatherSettings[mNextWeather]);
+            mEndpointFactor = factor;
+            mEndpointsValid = true;
+        }
+
         mResult.mCloudTexture = current.mCloudTexture;
         mResult.mNextCloudTexture = other.mCloudTexture;
         mResult.mCloudBlendFactor = mWeatherSettings[mNextWeather].cloudBlendFactor(factor);
 
+        // Task 0127 stage W-S3: the extra layers of the weather that is going fade out with the pictures, the next
+        // one's fade in (the same blend as the first picture's). At most as many as the renderer has.
+        {
+            blendExtraCloudLayers(
+                current.mExtraClouds, other.mExtraClouds, mResult.mCloudBlendFactor, mResult.mExtraClouds);
+            mResult.mHasGrade = current.mHasGrade || other.mHasGrade;
+            mResult.mGrade = lerp(current.mGrade, other.mGrade, factor);
+            mResult.mGradeTint = vsg::vec3(lerp(current.mGradeTint.x, other.mGradeTint.x, factor),
+                lerp(current.mGradeTint.y, other.mGradeTint.y, factor),
+                lerp(current.mGradeTint.z, other.mGradeTint.z, factor));
+        }
+
         mResult.mFogColor = lerp(current.mFogColor, other.mFogColor, factor);
+        // Task 0362 item 1: a weather with no near colour counts as its far colour (a single-colour fog) in the blend.
+        mResult.mHasFogNear = current.mHasFogNear || other.mHasFogNear;
+        if (mResult.mHasFogNear)
+            mResult.mFogNearColor = lerp(current.mHasFogNear ? current.mFogNearColor : current.mFogColor,
+                other.mHasFogNear ? other.mFogNearColor : other.mFogColor, factor);
+        // Task 0389 stage b: the aurora's gate fades with the transition, so it never pops.
+        mResult.mAuroraDriven = current.mAuroraDriven || other.mAuroraDriven;
+        mResult.mAuroraAllowed
+            = MWWorld::blendAuroraAllowed(current.mAuroraAllowed > 0.5f, other.mAuroraAllowed > 0.5f, factor);
+        // Task 0375: a weather with none counts as intensity 0 with the other weather's shape.
+        mResult.mHasVolumetric = current.mHasVolumetric || other.mHasVolumetric;
+        if (mResult.mHasVolumetric)
+            mResult.mVolumetric = MWWorld::blendVolumetric(
+                current.mHasVolumetric, current.mVolumetric, other.mHasVolumetric, other.mVolumetric, factor);
         mResult.mSunColor = lerp(current.mSunColor, other.mSunColor, factor);
         mResult.mSkyColor = lerp(current.mSkyColor, other.mSkyColor, factor);
 
         mResult.mAmbientColor = lerp(current.mAmbientColor, other.mAmbientColor, factor);
+        {
+            // Task 0355 stage k: the cubes blend as the flat colours do (a weather with none counts as its flat
+            // colour).
+            const auto rgb = [](const vsg::vec4& c) { return vsg::vec3(c.x, c.y, c.z); };
+            std::optional<Render::AmbientCube::Cube> a, b;
+            if (current.mHasAmbientCube)
+                a = current.mAmbientCube;
+            if (other.mHasAmbientCube)
+                b = other.mAmbientCube;
+            mResult.mHasAmbientCube = blendAmbientCubes(
+                a, rgb(current.mAmbientColor), b, rgb(other.mAmbientColor), factor, mResult.mAmbientCube);
+        }
         mResult.mSunDiscColor = lerp(current.mSunDiscColor, other.mSunDiscColor, factor);
         mResult.mFogDepth = lerp(current.mFogDepth, other.mFogDepth, factor);
         mResult.mDLFogFactor = lerp(current.mDLFogFactor, other.mDLFogFactor, factor);

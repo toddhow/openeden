@@ -1,10 +1,13 @@
 #ifndef GAME_MWBASE_SOUNDMANAGER_H
 #define GAME_MWBASE_SOUNDMANAGER_H
 
+#include <components/misc/vsgmath.hpp>
+
 #include <memory>
 #include <set>
 #include <string>
 #include <string_view>
+#include <vsg/maths/vec3.h>
 
 #include <components/vfs/pathutil.hpp>
 
@@ -34,7 +37,10 @@ namespace MWSound
     enum class MusicType
     {
         Normal,
-        MWScript
+        MWScript,
+        /// Task 0209: a game pack's own music (the neutral world's director). While it is the type, a Normal call from
+        /// a script cannot take the music channel over and a script's stop is ignored.
+        Neutral
     };
 
     class Sound;
@@ -148,6 +154,12 @@ namespace MWBase
         /// and get an average loudness value (scale [0,1]) at the current time position.
         /// If the actor is not saying anything, returns 0.
 
+        virtual bool getSayPlayback(
+            const MWWorld::ConstPtr& reference, std::string_view& file, float& seconds) const = 0;
+        ///< OpenEden task 0071: the file name passed to say() and the playback position in seconds of the line this
+        /// actor is saying now. False (and the arguments untouched) when it says nothing or the stream is not
+        /// playing. `file` points into the sound manager and stays valid until its next update. Main thread.
+
         virtual SoundStream* playTrack(const MWSound::DecoderPtr& decoder, Type type) = 0;
         ///< Play a 2D audio track, using a custom decoder. The caller is expected to call
         /// stopTrack with the returned handle when done.
@@ -186,7 +198,7 @@ namespace MWBase
         ///< Play_NoTrack is specified.
         ///< @param offset Number of seconds into the sound to start playback.
 
-        virtual Sound* playSound3D(const osg::Vec3f& initialPos, const ESM::RefId& soundId, float volume, float pitch,
+        virtual Sound* playSound3D(const vsg::vec3& initialPos, const ESM::RefId& soundId, float volume, float pitch,
             Type type = Type::Sfx, PlayMode mode = PlayMode::Normal, float offset = 0)
             = 0;
         ///< Play a 3D sound at \a initialPos. If the sound should be moving, it must be updated using
@@ -230,11 +242,10 @@ namespace MWBase
         virtual void pausePlayback() = 0;
         virtual void resumePlayback() = 0;
 
-        virtual void setListenerPosDir(
-            const osg::Vec3f& pos, const osg::Vec3f& dir, const osg::Vec3f& up, bool underwater)
+        virtual void setListenerPosDir(const vsg::vec3& pos, const vsg::vec3& dir, const vsg::vec3& up, bool underwater)
             = 0;
 
-        virtual void setListenerVel(const osg::Vec3f& vel) = 0;
+        virtual void setListenerVel(const vsg::vec3& vel) = 0;
 
         virtual void updatePtr(const MWWorld::ConstPtr& old, const MWWorld::ConstPtr& updated) = 0;
 

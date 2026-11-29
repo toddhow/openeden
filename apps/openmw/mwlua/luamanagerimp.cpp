@@ -3,17 +3,20 @@
 #include <filesystem>
 
 #include <MyGUI_InputManager.h>
-#include <osg/Stats>
 
 #include <sol/object.hpp>
 #include <sol/table.hpp>
 #include <sol/types.hpp>
 
 #include <components/debug/debuglog.hpp>
+#include <components/extension/bindings_store.hpp>
+#include <components/mwanimation/groups.hpp>
+#include <components/ui_lua/backendpackage.hpp>
+#include <components/ui_lua/renderoverlaypackage.hpp>
 
-#include <components/esm/luascripts.hpp>
 #include <components/esm3/esmreader.hpp>
 #include <components/esm3/esmwriter.hpp>
+#include <components/esmbridge/luascripts.hpp>
 
 #include <components/settings/values.hpp>
 
@@ -21,13 +24,14 @@
 
 #include <components/lua_ui/registerscriptsettings.hpp>
 #include <components/lua_ui/util.hpp>
+#include <components/misc/vsgmath.hpp>
 
+#include "../mwbase/extensionmanager.hpp"
 #include "../mwbase/windowmanager.hpp"
 #include "../mwbase/world.hpp"
 
-#include "../mwrender/bonegroup.hpp"
-#include "../mwrender/postprocessor.hpp"
-
+#include "../mwworld/cellstore.hpp"
+#include "../mwworld/class.hpp"
 #include "../mwworld/datetimemanager.hpp"
 #include "../mwworld/esmstore.hpp"
 #include "../mwworld/player.hpp"
@@ -36,6 +40,8 @@
 #include "../mwworld/worldmodel.hpp"
 
 #include "luabindings.hpp"
+#include "packbindings.hpp"
+
 #include "playerscripts.hpp"
 #include "types/types.hpp"
 #include "userdataserializer.hpp"
@@ -88,12 +94,31 @@ namespace MWLua
 
     void LuaManager::initConfiguration(bool reload)
     {
-        mConfiguration.init(MWBase::Environment::get().getESMStore()->getLuaScriptsCfg(), reload);
+        mConfiguration.init(MWBase::Environment::get().getESMStore()->getLuaScriptsCfg(), reload,
+            makePackRequirementCheck(mPackBindings));
         Log(Debug::Verbose) << "Lua scripts configuration (" << mConfiguration.size() << " scripts):";
         for (size_t i = 0; i < mConfiguration.size(); ++i)
             Log(Debug::Verbose) << "#" << i << " " << LuaUtil::scriptCfgToString(mConfiguration[i]);
         mMenuScripts.setAutoStartConf(mConfiguration.getMenuConf());
         mGlobalScripts.setAutoStartConf(mConfiguration.getGlobalConf());
+    }
+
+    void LuaManager::init(MWRender::RenderManager* renderManager)
+    {
+        mRenderManager = renderManager;
+        initPreLoad();
+        contentFilesLoaded();
+        initPostLoad();
+    }
+
+    void LuaManager::sendExtensionEvent(std::string eventName, const std::vector<ExtensionEventField>& fields)
+    {
+        mLua.protectedCall([&](LuaUtil::LuaView& view) {
+            sol::table payload(view.sol(), sol::create);
+            for (const ExtensionEventField& field : fields)
+                std::visit([&](const auto& value) { payload[field.mName] = value; }, field.mValue);
+            mLuaEvents.addExtensionEvent({ std::move(eventName), LuaUtil::serialize(payload) });
+        });
     }
 
     void LuaManager::initPreLoad()
@@ -103,7 +128,7 @@ namespace MWLua
             context.mType = Context::Load;
             context.mLuaManager = this;
             context.mLua = &mLua;
-
+            context.mRenderManager = mRenderManager;
             for (const auto& [name, package] : initCommonPackages(context))
                 mLua.addCommonPackage(name, package);
 
@@ -135,6 +160,7 @@ namespace MWLua
             globalContext.mObjectLists = &mObjectLists;
             globalContext.mLuaEvents = &mLuaEvents;
             globalContext.mSerializer = mGlobalSerializer.get();
+            globalContext.mRenderManager = mRenderManager;
 
             Context localContext = globalContext;
             localContext.mType = Context::Local;
@@ -159,6 +185,41 @@ namespace MWLua
             mLocalPackages["openmw.storage"] = LuaUtil::LuaStorage::initLocalPackage(view, &mGlobalStorage);
             mPlayerPackages["openmw.storage"]
                 = LuaUtil::LuaStorage::initPlayerPackage(view, &mGlobalStorage, &mPlayerStorage);
+
+            // The game pack's script namespaces (task 0097). Global scripts get the functions that read and the ones
+            // that change the game, local and player scripts only the readers, the menu only namespaces the pack
+            // marked menuSafe; load scripts get none. With no namespace declared every map is empty.
+            if (mPackBindings != nullptr)
+            {
+                for (const auto& [name, package] : initPackPackages(view.sol(), *mPackBindings, PackContext::Global))
+                    mGlobalScripts.addPackage(name, package);
+                for (const auto& [name, package] : initPackPackages(view.sol(), *mPackBindings, PackContext::Local))
+                {
+                    mLocalPackages[name] = package;
+                    mPlayerPackages[name] = package;
+                }
+                for (const auto& [name, package] : initPackPackages(view.sol(), *mPackBindings, PackContext::Menu))
+                    mMenuScripts.addPackage(name, package);
+            }
+
+            // The new UI system's backend (task 0162, `[GUI] rmlui`): each script that requires `openeden.ui` opens its
+            // own session on the overlay's queue. Player and menu scripts only.
+            if (mUiQueue != nullptr)
+            {
+                // Task 0164: one registry for each of the two script lifetimes, so that an updater is forgotten with
+                // the scripts it belongs to.
+                mUiPlayerUpdates = std::make_shared<UiLua::UpdateRegistry>();
+                mUiMenuUpdates = std::make_shared<UiLua::UpdateRegistry>();
+                const auto opener = [queue = mUiQueue] { return std::shared_ptr<Ui::Backend>(queue->openSession()); };
+                mPlayerPackages["openeden.uibackend"]
+                    = LuaUtil::makeReadOnly(UiLua::makeBackendPackage(view.sol(), opener, mUiPlayerUpdates));
+                mMenuScripts.addPackage("openeden.uibackend",
+                    LuaUtil::makeReadOnly(UiLua::makeBackendPackage(view.sol(), opener, mUiMenuUpdates)));
+            }
+
+            if (mRenderOverlay != nullptr)
+                mPlayerPackages["openeden.renderoverlay"]
+                    = LuaUtil::makeReadOnly(UiLua::makeRenderOverlayPackage(view.sol(), mRenderOverlay));
 
             mPlayerStorage.setActive(true);
             mGlobalStorage.setActive(false);
@@ -203,7 +264,7 @@ namespace MWLua
         mLuaEvents.addLocalEvent({ getId(target), name, std::move(binary) });
     }
 
-    void LuaManager::update()
+    void LuaManager::update(float frameDuration)
     {
         if (const int steps = Settings::lua().mGcStepsPerFrame; steps > 0)
             lua_gc(mLua.unsafeState(), LUA_GCSTEP, steps);
@@ -257,10 +318,10 @@ namespace MWLua
             mEngineEvents.callEngineHandlers();
             bool isPaused = timeManager.isPaused();
 
-            float frameDuration = MWBase::Environment::get().getFrameDuration();
+            float scriptFrameDuration = MWBase::Environment::get().getFrameDuration();
             for (LocalScripts* scripts : mActiveLocalScripts)
-                scripts->update(isPaused ? 0 : frameDuration);
-            mGlobalScripts.update(isPaused ? 0 : frameDuration);
+                scripts->update(isPaused ? 0 : scriptFrameDuration);
+            mGlobalScripts.update(isPaused ? 0 : scriptFrameDuration);
 
             mScriptTracker.unloadInactiveScripts(lua);
         });
@@ -291,7 +352,7 @@ namespace MWLua
         }
     }
 
-    void LuaManager::synchronizedUpdate()
+    void LuaManager::synchronizedUpdate(float dt)
     {
         mLua.protectedCall([&](LuaUtil::LuaView&) { synchronizedUpdateUnsafe(); });
     }
@@ -331,6 +392,7 @@ namespace MWLua
             mMenuScripts.onFrame(frameDuration);
             if (playerScripts)
                 playerScripts->onFrame(frameDuration);
+            runUiUpdaters();
         }
 
         for (const auto& [message, mode] : mUIMessages)
@@ -341,6 +403,10 @@ namespace MWLua
         mInGameConsoleMessages.clear();
 
         applyDelayedActions();
+
+        // The calls scripts made to functions of the game pack that change the game, in call order (task 0097)
+        if (mPackBindings != nullptr)
+            mPackBindings->mutateQueue().drain();
 
         if (mReloadAllScriptsRequested)
         {
@@ -355,6 +421,17 @@ namespace MWLua
                 playerScripts->uiModeChanged(*mDelayedUiModeChangedArg, true);
             mDelayedUiModeChangedArg = std::nullopt;
         }
+    }
+
+    void LuaManager::runUiUpdaters()
+    {
+        // Task 0164: `ui.update()` of every script that required `openeden.ui`, once a frame, after the scripts' own
+        // onFrame (what onFrame changed is flushed in the same frame). Menu scripts first, as in onFrame.
+        const auto report = [](const std::string& message) { Log(Debug::Error) << "[UI] update hook: " << message; };
+        if (mUiMenuUpdates != nullptr)
+            mUiMenuUpdates->runAll(report);
+        if (mUiPlayerUpdates != nullptr)
+            mUiPlayerUpdates->runAll(report);
     }
 
     void LuaManager::applyDelayedActions()
@@ -373,7 +450,7 @@ namespace MWLua
     {
         LuaUi::clearGameInterface();
         mUiResourceManager.clear();
-        MWBase::Environment::get().getWorld()->getPostProcessor()->disableDynamicShaders();
+        MWBase::Environment::get().getWindowManager()->setConsoleMode("");
         mActiveLocalScripts.clear();
         mLuaEvents.clear();
         mEngineEvents.clear();
@@ -381,6 +458,8 @@ namespace MWLua
         mMenuInputEvents.clear();
         mObjectLists.clear();
         mGlobalScripts.removeAllScripts();
+        if (mUiPlayerUpdates != nullptr)
+            mUiPlayerUpdates->clear(); // the player's scripts go below; their sessions' updaters with them
         mGlobalScriptsStarted = false;
         mNewGameStarted = false;
         mDelayedUiModeChangedArg = std::nullopt;
@@ -510,8 +589,8 @@ namespace MWLua
     }
 
     void LuaManager::playAnimation(const MWWorld::Ptr& actor, const std::string& groupname,
-        const MWRender::AnimPriority& priority, int blendMask, bool autodisable, float speedmult,
-        std::string_view start, std::string_view stop, float startpoint, uint32_t loops, bool loopfallback)
+        const MWAnim::Priority& priority, int blendMask, bool autodisable, float speedmult, std::string_view start,
+        std::string_view stop, float startpoint, uint32_t loops, bool loopfallback)
     {
         mLua.protectedCall([&](LuaUtil::LuaView& view) {
             sol::table options = view.newTable();
@@ -525,18 +604,18 @@ namespace MWLua
             options["forceLoop"] = loopfallback;
 
             bool priorityAsTable = false;
-            for (uint32_t i = 1; i < MWRender::sNumBlendMasks; i++)
-                if (priority[static_cast<MWRender::BoneGroup>(i)] != priority[static_cast<MWRender::BoneGroup>(0)])
+            for (uint32_t i = 1; i < MWAnim::sNumBlendMasks; i++)
+                if (priority[static_cast<MWAnim::BoneGroup>(i)] != priority[static_cast<MWAnim::BoneGroup>(0)])
                     priorityAsTable = true;
             if (priorityAsTable)
             {
                 sol::table priorityTable = view.newTable();
-                for (uint32_t i = 0; i < MWRender::sNumBlendMasks; i++)
-                    priorityTable[static_cast<MWRender::BoneGroup>(i)] = priority[static_cast<MWRender::BoneGroup>(i)];
+                for (uint32_t i = 0; i < MWAnim::sNumBlendMasks; i++)
+                    priorityTable[static_cast<MWAnim::BoneGroup>(i)] = priority[static_cast<MWAnim::BoneGroup>(i)];
                 options["priority"] = priorityTable;
             }
             else
-                options["priority"] = priority[MWRender::BoneGroup_LowerBody];
+                options["priority"] = priority[MWAnim::BoneGroup_LowerBody];
 
             // mEngineEvents.addToQueue(event);
             //  Has to be called immediately, otherwise engine details that depend on animations playing immediately
@@ -555,6 +634,11 @@ namespace MWLua
 
     void LuaManager::skillUse(const MWWorld::Ptr& actor, ESM::RefId skillId, int useType, float scale)
     {
+        // Task 0361d: an actor of a neutral (game pack) world has no Morrowind skills to train: the stub player ran,
+        // jumped and fought into "Your Athletics skill increased" messages in every Skyrim session. The pack has its
+        // own progression (`player progression`).
+        if (actor.isInCell() && actor.getCell()->isNeutral())
+            return;
         mEngineEvents.addToQueue(EngineEvents::OnSkillUse{ getId(actor), skillId.serializeText(), useType, scale });
     }
 
@@ -571,8 +655,11 @@ namespace MWLua
 
     void LuaManager::onHit(const MWWorld::Ptr& attacker, const MWWorld::Ptr& victim, const MWWorld::Ptr& weapon,
         const MWWorld::Ptr& ammo, int attackType, float attackStrength, float damage, bool isHealth,
-        const osg::Vec3f& hitPos, bool successful, MWMechanics::DamageSourceType sourceType)
+        const vsg::vec3& hitPos, bool successful, MWMechanics::DamageSourceType sourceType)
     {
+        // Every attack the engine resolves comes through here, so extensions hear of it from the one place too
+        MWBase::Environment::get().getExtensionManager()->actorHit(attacker, victim, damage, successful);
+
         mLua.protectedCall([&](LuaUtil::LuaView& view) {
             sol::table damageTable = view.newTable();
             if (isHealth)
@@ -590,7 +677,7 @@ namespace MWLua
             data["type"] = attackType;
             data["strength"] = attackStrength;
             data["damage"] = damageTable;
-            data["hitPos"] = hitPos;
+            data["hitPos"] = vsg::vec3(hitPos);
             data["successful"] = successful;
             switch (sourceType)
             {
@@ -818,6 +905,10 @@ namespace MWLua
         initConfiguration(true);
 
         mMenuScripts.removeAllScripts();
+        if (mUiMenuUpdates != nullptr)
+            mUiMenuUpdates->clear();
+        if (mUiPlayerUpdates != nullptr)
+            mUiPlayerUpdates->clear(); // the player's local scripts are loaded again below and register again
 
         mPlayerStorage.clearTemporaryAndRemoveCallbacks();
 
@@ -897,11 +988,6 @@ namespace MWLua
     void LuaManager::addTeleportPlayerAction(std::function<void()> action)
     {
         mTeleportPlayerAction = DelayedAction(&mLua, std::move(action), "TeleportPlayer");
-    }
-
-    void LuaManager::reportStats(unsigned int frameNumber, osg::Stats& stats) const
-    {
-        stats.setAttribute(frameNumber, "Lua UsedMemory", static_cast<double>(mLua.getTotalMemoryUsage()));
     }
 
     std::string LuaManager::formatResourceUsageStats() const
